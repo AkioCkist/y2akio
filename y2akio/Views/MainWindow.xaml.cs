@@ -7,6 +7,16 @@ namespace y2akio.Views;
 /// <summary>App window shell: title bar + sidebar (NavigationView) + page host (Frame).</summary>
 public sealed partial class MainWindow : Window
 {
+    private const int DefaultWidth  = 580;
+    private const int DefaultHeight = 800;
+    private const int MinWidth      = 420;
+    private const int MinHeight     = 500;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(System.IntPtr hwnd);
+
+    private readonly Microsoft.UI.Windowing.AppWindow _appWindow;
+
     public MainWindow()
     {
         InitializeComponent();
@@ -15,8 +25,13 @@ public sealed partial class MainWindow : Window
         var hWnd      = WinRT.Interop.WindowNative.GetWindowHandle(this);
         var windowId  = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hWnd);
         var appWindow = Microsoft.UI.Windowing.AppWindow.GetFromWindowId(windowId);
+        _appWindow = appWindow;
 
-        appWindow.Resize(new Windows.Graphics.SizeInt32(1280, 800));
+        // Compact phone-like window by default; sizes are in DIPs, scaled to the monitor's DPI.
+        var scale = GetDpiForWindow(hWnd) / 96.0;
+        if (scale <= 0) scale = 1;
+        var width  = (int)(DefaultWidth  * scale);
+        var height = (int)(DefaultHeight * scale);
 
         var iconPath = System.IO.Path.Combine(System.AppContext.BaseDirectory, "Assets", "app.ico");
         if (System.IO.File.Exists(iconPath))
@@ -24,13 +39,27 @@ public sealed partial class MainWindow : Window
             appWindow.SetIcon(iconPath);
         }
 
+        if (appWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter presenter)
+        {
+            presenter.PreferredMinimumWidth  = (int)(MinWidth  * scale);
+            presenter.PreferredMinimumHeight = (int)(MinHeight * scale);
+        }
+
         var displayArea = Microsoft.UI.Windowing.DisplayArea.GetFromWindowId(
             windowId, Microsoft.UI.Windowing.DisplayAreaFallback.Primary);
         if (displayArea != null)
         {
-            var centerX = (displayArea.WorkArea.Width  - 1280) / 2;
-            var centerY = (displayArea.WorkArea.Height - 800)  / 2;
-            appWindow.Move(new Windows.Graphics.PointInt32(centerX, centerY));
+            var work = displayArea.WorkArea;
+            width  = System.Math.Min(width,  work.Width);
+            height = System.Math.Min(height, work.Height);
+            appWindow.MoveAndResize(new Windows.Graphics.RectInt32(
+                work.X + (work.Width - width) / 2,
+                work.Y + (work.Height - height) / 2,
+                width, height));
+        }
+        else
+        {
+            appWindow.Resize(new Windows.Graphics.SizeInt32(width, height));
         }
 
         Title = "YT-DLP Media Downloader";
@@ -56,6 +85,9 @@ public sealed partial class MainWindow : Window
         ContentFrame.Navigate(typeof(HomePage));
 
         // ── Theme: apply saved preference, then react to changes made in SettingsPage ──
+        // "System" theme can also flip when Windows switches light/dark, so follow ActualTheme too.
+        if (Content is FrameworkElement themeRoot)
+            themeRoot.ActualThemeChanged += (_, _) => UpdateCaptionButtons();
         ApplyTheme(AppSettingsService.Instance.Theme);
         AppSettingsService.Instance.SettingsChanged += (_, args) =>
         {
@@ -87,6 +119,30 @@ public sealed partial class MainWindow : Window
             AppTheme.Dark  => ElementTheme.Dark,
             _              => ElementTheme.Default,   // follows Windows system setting
         };
+        UpdateCaptionButtons();
+    }
+
+    /// <summary>
+    /// Minimize / maximize / close are drawn by Windows, not XAML, so they don't follow the app's
+    /// RequestedTheme. Without this, a dark app on a light Windows shows dark glyphs on a dark bar.
+    /// </summary>
+    private void UpdateCaptionButtons()
+    {
+        if (Content is not FrameworkElement root) return;
+        var titleBar = _appWindow.TitleBar;
+        var dark = root.ActualTheme == ElementTheme.Dark;
+
+        Windows.UI.Color Argb(byte a, byte r, byte g, byte b) => Windows.UI.Color.FromArgb(a, r, g, b);
+        byte fg = dark ? (byte)0xFF : (byte)0x00;
+
+        titleBar.ButtonBackgroundColor         = Microsoft.UI.Colors.Transparent;
+        titleBar.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+        titleBar.ButtonForegroundColor         = Argb(0xFF, fg, fg, fg);
+        titleBar.ButtonInactiveForegroundColor = Argb(0x80, fg, fg, fg);
+        titleBar.ButtonHoverForegroundColor    = Argb(0xFF, fg, fg, fg);
+        titleBar.ButtonHoverBackgroundColor    = Argb(0x1A, fg, fg, fg);
+        titleBar.ButtonPressedForegroundColor  = Argb(0xFF, fg, fg, fg);
+        titleBar.ButtonPressedBackgroundColor  = Argb(0x33, fg, fg, fg);
     }
 
     /// <summary>Number of running + waiting downloads on the sidebar item.</summary>
@@ -126,6 +182,10 @@ public sealed partial class MainWindow : Window
             case "compress":
                 if (ContentFrame.CurrentSourcePageType != typeof(MediaCompressPage))
                     ContentFrame.Navigate(typeof(MediaCompressPage));
+                break;
+            case "studocu":
+                if (ContentFrame.CurrentSourcePageType != typeof(StudocuPage))
+                    ContentFrame.Navigate(typeof(StudocuPage));
                 break;
         }
     }

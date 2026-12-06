@@ -53,7 +53,7 @@
         <Border Grid.Row="2" CornerRadius="8" Padding="16,12"
                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
-            <Grid ColumnSpacing="24" RowSpacing="8">
+            <Grid ColumnSpacing="24" RowSpacing="8" helpers:ResponsiveLayout.StackBelow="740">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
@@ -64,7 +64,7 @@
                 <StackPanel Grid.Column="0" Spacing="6">
                     <TextBlock x:Name="SpeedLimitLabel" Text="Speed limit (KB/s, 0 = unlimited)" FontSize="12" Opacity="0.7" />
                     <NumberBox x:Name="SpeedLimitBox" Minimum="0" Maximum="1000000" SmallChange="256" LargeChange="1024"
-                               SpinButtonPlacementMode="Compact" Width="220" ValueChanged="SpeedLimitBox_ValueChanged" />
+                               SpinButtonPlacementMode="Compact" Width="220" HorizontalAlignment="Left" ValueChanged="SpeedLimitBox_ValueChanged" />
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Spacing="6">

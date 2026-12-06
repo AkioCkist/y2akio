@@ -54,6 +54,20 @@ public sealed partial class SettingsPage : Page
         SiteSubfoldersToggle.IsOn = s.SiteSubfolders;
         AudioFolderBox.Text = s.AudioSaveFolder;
         UpdateCookiesState();
+
+        StudocuFolderBox.Text = s.StudocuSaveFolder;
+        StudocuWaitBox.Value = s.StudocuPageWaitSeconds;
+        StudocuOpenToggle.IsOn = s.StudocuOpenWhenDone;
+
+        // The Studocu tab's own folder button changes the same setting. This page is created per visit,
+        // so drop the handler when it leaves.
+        EventHandler<AppSettingsChangedEventArgs> onChanged = (_, args) =>
+        {
+            if (args.StudocuChanged || args.SaveFolderChanged)
+                DispatcherQueue.TryEnqueue(() => StudocuFolderBox.Text = AppSettingsService.Instance.StudocuSaveFolder);
+        };
+        s.SettingsChanged += onChanged;
+        Unloaded += (_, _) => s.SettingsChanged -= onChanged;
     }
 
     // ─── Localization ────────────────────────────────────────────────────────
@@ -99,6 +113,38 @@ public sealed partial class SettingsPage : Page
         ClipboardDesc.Text          = L("Settings.ClipboardDesc");
         SiteFoldersTitle.Text       = L("Settings.SiteFolders");
         SiteFoldersDesc.Text        = L("Settings.SiteFoldersDesc");
+
+        StudocuSectionHeader.Text   = L("Settings.Studocu");
+        StudocuFolderTitle.Text     = L("Settings.StudocuFolder");
+        StudocuFolderDesc.Text      = L("Settings.StudocuFolderDesc");
+        BrowseStudocuButton.Content = L("Settings.Browse");
+        StudocuWaitTitle.Text       = L("Settings.StudocuWait");
+        StudocuWaitDesc.Text        = L("Settings.StudocuWaitDesc");
+        StudocuOpenTitle.Text       = L("Settings.StudocuOpen");
+        StudocuOpenDesc.Text        = L("Settings.StudocuOpenDesc");
+    }
+
+    // ─── Studocu PDF ─────────────────────────────────────────────────────────
+
+    private async void BrowseStudocuButton_Click(object sender, RoutedEventArgs e)
+    {
+        var folder = await PickFolderAsync();
+        if (folder is null) return;
+        AppSettingsService.Instance.UpdateStudocuSettings(d => d.StudocuSaveFolder = folder.Path);
+        StudocuFolderBox.Text = AppSettingsService.Instance.StudocuSaveFolder;
+    }
+
+    private void StudocuSetting_Changed(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    {
+        if (_loading) return;
+        var seconds = double.IsNaN(StudocuWaitBox.Value) ? 6 : (int)StudocuWaitBox.Value;
+        AppSettingsService.Instance.UpdateStudocuSettings(d => d.StudocuPageWaitSeconds = Math.Clamp(seconds, 2, 60));
+    }
+
+    private void StudocuOpenToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        AppSettingsService.Instance.UpdateStudocuSettings(d => d.StudocuOpenWhenDone = StudocuOpenToggle.IsOn);
     }
 
     private static string L(string key) => LocalizationService.Get(key);

@@ -15,6 +15,7 @@ public class AppSettingsChangedEventArgs : EventArgs
     public bool SaveFolderChanged { get; init; }
     public bool CookiesChanged { get; init; }
     public bool DownloadSettingsChanged { get; init; }
+    public bool StudocuChanged { get; init; }
 }
 
 /// <summary>
@@ -58,6 +59,23 @@ public class AppSettingsService
         Save();
         SettingsChanged?.Invoke(this, new AppSettingsChangedEventArgs { DownloadSettingsChanged = true });
     }
+
+    // ── Studocu PDF ──
+    /// <summary>Where Studocu PDFs are saved: their own folder, or the video folder when none is set.</summary>
+    public string StudocuSaveFolder =>
+        string.IsNullOrWhiteSpace(_data.StudocuSaveFolder) ? VideoSaveFolder : _data.StudocuSaveFolder;
+    /// <summary>How long to wait for Studocu to render one page before moving on (seconds).</summary>
+    public int StudocuPageWaitSeconds => Math.Clamp(_data.StudocuPageWaitSeconds, 2, 60);
+    public bool StudocuOpenWhenDone => _data.StudocuOpenWhenDone;
+
+    /// <summary>Updates one or more Studocu PDF settings, then saves and notifies once.</summary>
+    public void UpdateStudocuSettings(Action<AppSettingsData> change)
+    {
+        change(_data);
+        Save();
+        SettingsChanged?.Invoke(this, new AppSettingsChangedEventArgs { StudocuChanged = true });
+    }
+
     public string CookiesSourceName => _data.CookiesSourceName ?? "";
 
     private AppSettingsService()
@@ -248,4 +266,9 @@ public class AppSettingsData
     public bool ResumeOnStartup { get; set; } = true;
     public bool WatchClipboard { get; set; }
     public bool SiteSubfolders { get; set; }
+
+    // Studocu PDF
+    public string StudocuSaveFolder { get; set; } = "";     // "" = use the video save folder
+    public int StudocuPageWaitSeconds { get; set; } = 6;
+    public bool StudocuOpenWhenDone { get; set; }
 }

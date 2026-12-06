@@ -47,6 +47,11 @@
     <Manifest Include="$(ApplicationManifest)" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Injected into the Studocu page by StudocuService (Studocu PDF tab). -->
+    <EmbeddedResource Include="Services\Studocu\studocu.js" LogicalName="y2akio.Studocu.studocu.js" />
+  </ItemGroup>
+
   <!--
     Defining the "Msix" ProjectCapability here allows the Single-project MSIX Packaging
     Tools extension to be activated for this project even if the Windows App SDK Nuget

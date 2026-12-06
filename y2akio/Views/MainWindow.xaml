@@ -7,7 +7,7 @@
         <MicaBackdrop Kind="BaseAlt" />
     </Window.SystemBackdrop>
 
-    <Grid>
+    <Grid Background="{ThemeResource AppBackgroundBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="30" />
             <RowDefinition Height="*" />
@@ -55,6 +55,12 @@
                 <NavigationViewItem Content="Compress" Tag="compress">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE74A;" FontFamily="Segoe Fluent Icons" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
+                <NavigationViewItem Content="Studocu PDF" Tag="studocu">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xEA90;" FontFamily="Segoe Fluent Icons" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 

@@ -47,6 +47,7 @@ public sealed partial class HomePage : Page
         InitializeComponent();
 
         InitHistoryView();
+        InitResponsiveGallery();
         Unloaded += (_, _) => UntrackJobs();
 
         // Load default save folders from persisted settings

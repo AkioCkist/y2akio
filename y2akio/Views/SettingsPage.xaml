@@ -382,6 +382,66 @@
                 </Grid>
             </Border>
 
+            <!-- ══════════════ STUDOCU PDF ══════════════ -->
+            <TextBlock x:Name="StudocuSectionHeader"
+                       Text="Studocu PDF"
+                       FontSize="12"
+                       FontWeight="SemiBold"
+                       Opacity="0.6"
+                       Margin="4,24,0,4" />
+
+            <Border CornerRadius="8,8,0,0" Padding="16,14"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1,1,1,0">
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="2*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock x:Name="StudocuFolderTitle" FontSize="14" />
+                        <TextBlock x:Name="StudocuFolderDesc" FontSize="12" Opacity="0.6" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <TextBox x:Name="StudocuFolderBox" Grid.Column="1" IsReadOnly="True" VerticalAlignment="Center" />
+                    <Button x:Name="BrowseStudocuButton" Grid.Column="2" VerticalAlignment="Center" Click="BrowseStudocuButton_Click" />
+                </Grid>
+            </Border>
+            <Border Height="1" Background="{ThemeResource CardStrokeColorDefaultBrush}" HorizontalAlignment="Stretch" Margin="16,0" />
+            <Border CornerRadius="0" Padding="16,14"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1,0,1,0">
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock x:Name="StudocuWaitTitle" FontSize="14" />
+                        <TextBlock x:Name="StudocuWaitDesc" FontSize="12" Opacity="0.6" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <NumberBox x:Name="StudocuWaitBox" Grid.Column="1" Minimum="2" Maximum="60" Width="140"
+                               SpinButtonPlacementMode="Inline" ValueChanged="StudocuSetting_Changed" />
+                </Grid>
+            </Border>
+            <Border Height="1" Background="{ThemeResource CardStrokeColorDefaultBrush}" HorizontalAlignment="Stretch" Margin="16,0" />
+            <Border CornerRadius="0,0,8,8" Padding="16,14"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1,0,1,1">
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock x:Name="StudocuOpenTitle" FontSize="14" />
+                        <TextBlock x:Name="StudocuOpenDesc" FontSize="12" Opacity="0.6" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <ToggleSwitch x:Name="StudocuOpenToggle" Grid.Column="1" OnContent="" OffContent="" MinWidth="0"
+                                  Toggled="StudocuOpenToggle_Toggled" />
+                </Grid>
+            </Border>
+
             <!-- ══════════════ ABOUT ══════════════ -->
             <TextBlock x:Name="AboutSectionHeader"
                        Text="About"

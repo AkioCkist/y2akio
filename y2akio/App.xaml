@@ -21,16 +21,50 @@
                     <SolidColorBrush x:Key="PrimaryActionButtonBorder" Color="#A01830" />
                     <media:BitmapImage x:Key="FacebookIconSource" UriSource="ms-appx:///Assets/icon/dark/fb_dark.png" />
                     <media:BitmapImage x:Key="GitHubIconSource" UriSource="ms-appx:///Assets/icon/dark/github_dark.png" />
+
+                    <!-- Dark keeps the Mica backdrop showing through -->
+                    <SolidColorBrush x:Key="AppBackgroundBrush" Color="Transparent" />
+                    <SolidColorBrush x:Key="IconTileBackground" Color="#332B7FD1" />
+                    <Color x:Key="BrandGradientStart">#F58AFB</Color>
+                    <Color x:Key="BrandGradientEnd">#F25EE7</Color>
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Light">
-                    <!-- Light theme: Clean Brown accent (#7A4B2A) -->
-                    <SolidColorBrush x:Key="PrimaryActionButtonBackground" Color="#7A4B2A" />
+                    <!-- Light theme: "Blush" palette built around the brand pink.
+                         Background  #FFF8FC → #F4F1FA  (blush → lavender mist)
+                         Accent      #C026D3  fuchsia, hover #B01EC2, pressed #8E1A9E
+                         Text on accent: white (contrast ≈ 4.8:1) -->
+                    <SolidColorBrush x:Key="PrimaryActionButtonBackground" Color="#C026D3" />
                     <SolidColorBrush x:Key="PrimaryActionButtonForeground" Color="White" />
-                    <SolidColorBrush x:Key="PrimaryActionButtonPointerOverBackground" Color="#8C5833" />
-                    <SolidColorBrush x:Key="PrimaryActionButtonPressedBackground" Color="#663E21" />
-                    <SolidColorBrush x:Key="PrimaryActionButtonBorder" Color="#663E21" />
+                    <SolidColorBrush x:Key="PrimaryActionButtonPointerOverBackground" Color="#B01EC2" />
+                    <SolidColorBrush x:Key="PrimaryActionButtonPressedBackground" Color="#8E1A9E" />
+                    <SolidColorBrush x:Key="PrimaryActionButtonBorder" Color="#A21CAF" />
                     <media:BitmapImage x:Key="FacebookIconSource" UriSource="ms-appx:///Assets/icon/light/fb_light.png" />
                     <media:BitmapImage x:Key="GitHubIconSource" UriSource="ms-appx:///Assets/icon/light/github_light.png" />
+
+                    <!-- Opaque soft gradient instead of Mica, so the wallpaper colour no longer tints the app -->
+                    <LinearGradientBrush x:Key="AppBackgroundBrush" StartPoint="0,0" EndPoint="0.4,1">
+                        <GradientStop Color="#FFF8FC" Offset="0" />
+                        <GradientStop Color="#FBF5FB" Offset="0.45" />
+                        <GradientStop Color="#F4F1FA" Offset="1" />
+                    </LinearGradientBrush>
+                    <SolidColorBrush x:Key="IconTileBackground" Color="#1FC026D3" />
+                    <Color x:Key="BrandGradientStart">#E352DA</Color>
+                    <Color x:Key="BrandGradientEnd">#B321C6</Color>
+
+                    <!-- System accent → fuchsia: checkboxes, toggles, links, progress bars, focus lines -->
+                    <Color x:Key="SystemAccentColor">#C026D3</Color>
+                    <Color x:Key="SystemAccentColorLight1">#D946EF</Color>
+                    <Color x:Key="SystemAccentColorLight2">#E879F9</Color>
+                    <Color x:Key="SystemAccentColorLight3">#F0ABFC</Color>
+                    <Color x:Key="SystemAccentColorDark1">#C026D3</Color>
+                    <Color x:Key="SystemAccentColorDark2">#A21CAF</Color>
+                    <Color x:Key="SystemAccentColorDark3">#86198F</Color>
+                    <SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="#C026D3" />
+                    <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" Color="#C026D3" Opacity="0.9" />
+                    <SolidColorBrush x:Key="AccentFillColorTertiaryBrush" Color="#C026D3" Opacity="0.8" />
+                    <SolidColorBrush x:Key="AccentTextFillColorPrimaryBrush" Color="#A21CAF" />
+                    <SolidColorBrush x:Key="AccentTextFillColorSecondaryBrush" Color="#86198F" />
+                    <SolidColorBrush x:Key="AccentTextFillColorTertiaryBrush" Color="#C026D3" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
 

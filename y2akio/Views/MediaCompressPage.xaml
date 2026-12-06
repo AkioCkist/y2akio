@@ -1,18 +1,19 @@
 <Page
     x:Class="y2akio.Views.MediaCompressPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:helpers="using:y2akio.Helpers">
 
     <ScrollViewer Padding="24,8,24,24" HorizontalScrollBarVisibility="Disabled">
-        <StackPanel Width="1000" HorizontalAlignment="Center" Spacing="20">
+        <StackPanel MaxWidth="1000" Spacing="20">
 
             <!-- Header -->
             <StackPanel HorizontalAlignment="Center" Spacing="8" Margin="0,24,0,8">
                 <TextBlock Text="Media Compress" FontSize="32" FontWeight="Bold" HorizontalAlignment="Center">
                     <TextBlock.Foreground>
                         <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                            <GradientStop Color="#F58AFB" Offset="0" />
-                            <GradientStop Color="#F25EE7" Offset="1" />
+                            <GradientStop Color="{ThemeResource BrandGradientStart}" Offset="0" />
+                            <GradientStop Color="{ThemeResource BrandGradientEnd}" Offset="1" />
                         </LinearGradientBrush>
                     </TextBlock.Foreground>
                 </TextBlock>
@@ -27,7 +28,7 @@
                 <StackPanel Spacing="20">
 
                     <!-- Grid chính chứa 2 cột -->
-                    <Grid ColumnSpacing="24">
+                    <Grid ColumnSpacing="24" helpers:ResponsiveLayout.StackBelow="600">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="1*" />
                             <ColumnDefinition Width="1*" />

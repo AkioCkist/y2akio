@@ -1,0 +1,93 @@
+<Page
+    x:Class="y2akio.Views.StudocuPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    NavigationCacheMode="Required">
+
+    <ScrollViewer Padding="24,8,24,24" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel MaxWidth="1000" Spacing="20">
+
+            <!-- Header -->
+            <StackPanel HorizontalAlignment="Center" Spacing="8" Margin="0,24,0,8">
+                <TextBlock x:Name="PageTitle" Text="Studocu PDF" FontSize="32" FontWeight="Bold" HorizontalAlignment="Center">
+                    <TextBlock.Foreground>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                            <GradientStop Color="{ThemeResource BrandGradientStart}" Offset="0" />
+                            <GradientStop Color="{ThemeResource BrandGradientEnd}" Offset="1" />
+                        </LinearGradientBrush>
+                    </TextBlock.Foreground>
+                </TextBlock>
+                <TextBlock x:Name="SubtitleText" Opacity="0.7" FontSize="14" HorizontalAlignment="Center"
+                           TextAlignment="Center" TextWrapping="Wrap" />
+            </StackPanel>
+
+            <Border Padding="20" CornerRadius="12"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <StackPanel Spacing="14">
+
+                    <!-- Link -->
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="UrlTextBox" Grid.Column="0" KeyDown="UrlTextBox_KeyDown" />
+                        <Button x:Name="OpenButton" Grid.Column="1" Click="OpenButton_Click" />
+                    </Grid>
+
+                    <!-- Live document view: Studocu needs a real browser (Cloudflare), and the user can sign in here -->
+                    <Border CornerRadius="8" Height="460"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                        <Grid>
+                            <TextBlock x:Name="BrowserPlaceholder" Opacity="0.4" TextWrapping="Wrap" TextAlignment="Center"
+                                       Margin="24" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            <!-- Never Collapsed: a WebView2 that starts collapsed can stay "hidden" to the page after it is
+                                 shown, and a hidden page doesn't render, so Studocu never fills its pages. -->
+                            <WebView2 x:Name="Browser" />
+                        </Grid>
+                    </Border>
+
+                    <TextBlock x:Name="DocInfoText" Opacity="0.75" FontSize="13" TextWrapping="Wrap" />
+
+                    <!-- Output folder -->
+                    <StackPanel Spacing="6">
+                        <TextBlock x:Name="SaveToLabel" Opacity="0.7" FontSize="12" />
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="OutputFolderText" Grid.Column="0" VerticalAlignment="Center"
+                                       Opacity="0.6" FontSize="12" TextTrimming="CharacterEllipsis" />
+                            <Button x:Name="ChooseFolderButton" Grid.Column="1" Click="ChooseFolderButton_Click" />
+                        </Grid>
+                    </StackPanel>
+
+                    <!-- Actions -->
+                    <StackPanel Spacing="10">
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Button x:Name="SaveButton" Grid.Column="0" Height="40" HorizontalAlignment="Stretch"
+                                    IsEnabled="False" Style="{StaticResource PrimaryActionButtonStyle}" Click="SaveButton_Click" />
+                            <Button x:Name="CancelButton" Grid.Column="1" Height="40" Visibility="Collapsed" Click="CancelButton_Click" />
+                        </Grid>
+                        <StackPanel x:Name="ProgressPanel" Spacing="4" Visibility="Collapsed">
+                            <ProgressBar x:Name="SaveProgress" Minimum="0" Maximum="100" />
+                            <TextBlock x:Name="ProgressText" Opacity="0.7" FontSize="12" />
+                        </StackPanel>
+                        <InfoBar x:Name="PreviewBar" Severity="Warning" IsOpen="False" IsClosable="True" />
+                        <InfoBar x:Name="ResultBar" Severity="Success" IsOpen="False" IsClosable="True" />
+                        <InfoBar x:Name="ErrorBar" Severity="Error" IsOpen="False" IsClosable="True" />
+                    </StackPanel>
+
+                </StackPanel>
+            </Border>
+
+        </StackPanel>
+    </ScrollViewer>
+</Page>

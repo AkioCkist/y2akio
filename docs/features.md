@@ -84,6 +84,17 @@ The output name can include the download date and time, channel/uploader, and me
 - Outputs: WebP, JPEG, PNG, GIF, or BMP.
 - Provides a quality control where supported and shows the resulting file size.
 
+## Studocu PDF
+
+The **Studocu PDF** tab saves a Studocu document (`studocu.com` / `studocu.vn`) as a PDF:
+
+- The document opens in an embedded Microsoft Edge WebView2 view, because Studocu sits behind Cloudflare and plain HTTP requests are refused. Any check or sign-in Studocu asks for is done in that view; the sign-in is kept in `%LOCALAPPDATA%\Y2Akio\WebView2`.
+- **Save as PDF** makes Studocu render every page, waits for the page images, lays the pages out one per sheet at their real paper size and prints them with Chromium's own PDF engine, so text stays selectable.
+- Only pages Studocu shows to the current account are saved. Pages it locks behind a blurred preview are left out (the tab says how many), not unlocked.
+- The pages are copied into a clean print layout before printing, so Studocu's header, banners and ads never end up in the PDF, and the result is the same whatever the window size.
+- A save keeps going when the window is covered by other windows. Switching to another tab inside the app can pause page rendering until you come back to the Studocu tab.
+- **Settings → Studocu PDF**: save folder (shared with the tab's *Choose Folder*; defaults to the video folder), wait per page (2–60 s, default 6; raise it if pages are missing on a slow connection), and *Open the PDF when it's saved*.
+
 ## Application experience
 
 - English and Vietnamese UI on the downloader and settings pages.

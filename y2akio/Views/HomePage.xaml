@@ -4,11 +4,12 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="using:y2akio"
     xmlns:models="using:y2akio.Models"
-    xmlns:thumbnails="using:y2akio.Helpers">
+    xmlns:thumbnails="using:y2akio.Helpers"
+    xmlns:helpers="using:y2akio.Helpers">
 
     <!-- Nội dung chính -->
     <ScrollViewer Padding="24,8,24,24" HorizontalScrollBarVisibility="Disabled">
-        <StackPanel Width="1000" HorizontalAlignment="Center" Spacing="20">
+        <StackPanel MaxWidth="1000" Spacing="20">
 
             <!-- Header / logo -->
             <StackPanel HorizontalAlignment="Center" Spacing="20" Margin="0,24,0,24">
@@ -28,8 +29,8 @@
                         <TextBlock Text="AKIO" FontSize="42" FontWeight="Black" VerticalAlignment="Center">
                             <TextBlock.Foreground>
                                 <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                                    <GradientStop Color="#F58AFB" Offset="0" />
-                                    <GradientStop Color="#F25EE7" Offset="1" />
+                                    <GradientStop Color="{ThemeResource BrandGradientStart}" Offset="0" />
+                                    <GradientStop Color="{ThemeResource BrandGradientEnd}" Offset="1" />
                                 </LinearGradientBrush>
                             </TextBlock.Foreground>
                         </TextBlock>
@@ -81,6 +82,7 @@
 
             <!-- Analyzed video + download options -->
             <Grid x:Name="OptionsPanel" Visibility="Collapsed" ColumnSpacing="24" Padding="20"
+                  helpers:ResponsiveLayout.StackBelow="740"
                   CornerRadius="12" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                   BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
                 <Grid.ColumnDefinitions>
@@ -375,14 +377,14 @@
                 </Grid.RowDefinitions>
 
                 <!-- Header: post info + selection shortcuts -->
-                <Grid Grid.Row="0" ColumnSpacing="12">
+                <Grid x:Name="GalleryHeaderGrid" Grid.Row="0" ColumnSpacing="12" RowSpacing="10">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <Border Grid.Column="0" Width="40" Height="40" CornerRadius="8"
-                            Background="#33F25EE7" VerticalAlignment="Center">
+                            Background="{ThemeResource IconTileBackground}" VerticalAlignment="Center">
                         <FontIcon Glyph="&#xEB9F;" FontFamily="Segoe Fluent Icons" FontSize="18" />
                     </Border>
                     <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
@@ -390,7 +392,7 @@
                                    TextTrimming="CharacterEllipsis" MaxLines="1" />
                         <TextBlock x:Name="GalleryMetaText" Opacity="0.6" FontSize="12" TextTrimming="CharacterEllipsis" />
                     </StackPanel>
-                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <StackPanel x:Name="GalleryHeaderActions" Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                         <Button x:Name="GallerySelectAllButton" Content="Select all" FontSize="12"
                                 Click="GallerySelectAllButton_Click" />
                         <Button x:Name="GalleryDeselectAllButton" Content="Deselect all" FontSize="12"
@@ -445,7 +447,7 @@
                 <StackPanel Grid.Row="2" Spacing="14">
                     <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
 
-                    <Grid ColumnSpacing="8">
+                    <Grid x:Name="GalleryFooterGrid" ColumnSpacing="8" RowSpacing="8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
@@ -538,7 +540,7 @@
                                     </Grid.ColumnDefinitions>
 
                                     <Border Grid.Column="0" Width="36" Height="36" CornerRadius="8"
-                                            Background="#332B7FD1" VerticalAlignment="Center">
+                                            Background="{ThemeResource IconTileBackground}" VerticalAlignment="Center">
                                         <FontIcon Glyph="{x:Bind KindGlyph}" FontFamily="Segoe Fluent Icons" FontSize="16" />
                                     </Border>
 
