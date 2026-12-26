@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -13,12 +12,6 @@ namespace y2akio.Helpers;
 /// </summary>
 internal static class MediaPathRepair
 {
-    private static readonly HashSet<string> NotMedia = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".part", ".ytdl", ".y2apart", ".json", ".tmp", ".temp", ".srt", ".vtt", ".ass", ".ssa", ".sub",
-        ".jpg", ".jpeg", ".png", ".webp", ".description", ".lrc",
-    };
-
     /// <summary>Letters and digits only, ASCII only, lower case: what survives the lossy printing on both sides.</summary>
     public static string Loose(string fileName)
     {
@@ -53,29 +46,6 @@ internal static class MediaPathRepair
         catch
         {
             return null;
-        }
-    }
-
-    /// <summary>
-    /// The download's real output: <paramref name="parsedPath"/> when it exists, else the same name with
-    /// lost characters restored, else the newest media file this run created in <paramref name="folder"/>.
-    /// </summary>
-    public static string? ResolveOutput(string? parsedPath, string folder, ISet<string> filesBefore, DateTime startedAt)
-    {
-        if (!string.IsNullOrWhiteSpace(parsedPath) && File.Exists(parsedPath)) return parsedPath;
-        if (FindByLooseName(parsedPath, folder, DateTime.Now) is { } byName) return byName;
-
-        try
-        {
-            return new DirectoryInfo(folder).EnumerateFiles()
-                .Where(f => !filesBefore.Contains(f.FullName) && f.LastWriteTime >= startedAt.AddSeconds(-5)
-                            && !NotMedia.Contains(f.Extension) && !f.Name.Contains(".y2a", StringComparison.OrdinalIgnoreCase))
-                .OrderByDescending(f => f.LastWriteTime)
-                .FirstOrDefault()?.FullName ?? parsedPath;
-        }
-        catch
-        {
-            return parsedPath;
         }
     }
 }

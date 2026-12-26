@@ -258,13 +258,14 @@ public class FacebookPostService
             (html, _) = await MediaGalleryService.GetPageAsync(
                 $"https://www.facebook.com/media/set/?set={Uri.EscapeDataString(token)}&type=3", cookieHeader, ct);
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
             return; // keep what the post page had
         }
 
-        var known = post.Items.ToDictionary(x => x.MediaId, x => x.Item);
+        // First one wins: the same photo can be embedded twice, or come without an id.
+        var known = post.Items.Where(x => x.MediaId.Length > 0).DistinctBy(x => x.MediaId).ToDictionary(x => x.MediaId, x => x.Item);
         var ordered = new List<(string, MediaGalleryItem)>();
         var seen = new HashSet<string>();
 

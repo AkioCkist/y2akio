@@ -54,7 +54,8 @@ public sealed partial class HomePage : Page
         VideoSaveLocationTextBox.Text = AppSettingsService.Instance.VideoSaveFolder;
         AudioSaveLocationTextBox.Text = AppSettingsService.Instance.AudioSaveFolder;
 
-        ToastService.Log = msg => AppendLog(msg);
+        Action<string> toastLog = msg => AppendLog(msg);
+        ToastService.Log = toastLog;
 
         _ = HistoryService.Instance.EnsureLoadedAsync();
         ShowPendingClipboardLink();
@@ -64,20 +65,29 @@ public sealed partial class HomePage : Page
         // Apply current language on page load
         ApplyLanguage();
 
-        // React to language changes (from SettingsPage or elsewhere)
-        LocalizationService.LanguageChanged += (_, _) =>
-            DispatcherQueue.TryEnqueue(ApplyLanguage);
-
-        // React to save-folder changes made in SettingsPage
-        AppSettingsService.Instance.SettingsChanged += (_, args) =>
+        // React to language and save-folder changes. These events live as long as the app, so a page that is
+        // navigated away from has to let go of them: it would be kept in memory, and updated, forever.
+        LocalizationService.LanguageChanged += OnLanguageChanged;
+        AppSettingsService.Instance.SettingsChanged += OnSettingsChanged;
+        Unloaded += (_, _) =>
         {
-            if (!args.SaveFolderChanged) return;
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                VideoSaveLocationTextBox.Text = AppSettingsService.Instance.VideoSaveFolder;
-                AudioSaveLocationTextBox.Text = AppSettingsService.Instance.AudioSaveFolder;
-            });
+            LocalizationService.LanguageChanged -= OnLanguageChanged;
+            AppSettingsService.Instance.SettingsChanged -= OnSettingsChanged;
+            if (ToastService.Log == toastLog) ToastService.Log = null;
+            _galleryLoadCts?.Cancel();
         };
+    }
+
+    private void OnLanguageChanged(object? sender, EventArgs e) => DispatcherQueue.TryEnqueue(ApplyLanguage);
+
+    private void OnSettingsChanged(object? sender, AppSettingsChangedEventArgs args)
+    {
+        if (!args.SaveFolderChanged) return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            VideoSaveLocationTextBox.Text = AppSettingsService.Instance.VideoSaveFolder;
+            AudioSaveLocationTextBox.Text = AppSettingsService.Instance.AudioSaveFolder;
+        });
     }
 
     // ─── Localization ─────────────────────────────────────────────────────────
@@ -197,9 +207,17 @@ public sealed partial class HomePage : Page
 
     private async Task AnalyzeAsync()
     {
-        var url = UrlTextBox.Text?.Trim();
-        if (string.IsNullOrWhiteSpace(url) || _analyzeInProgress)
+        var input = UrlTextBox.Text?.Trim();
+        if (string.IsNullOrWhiteSpace(input) || _analyzeInProgress)
             return;
+
+        // Share texts, missing https://, stray quotes...; "ytsearch5:some words" is yt-dlp's own search syntax.
+        var url = input.StartsWith("ytsearch", StringComparison.OrdinalIgnoreCase) ? input : LinkInput.Normalize(input);
+        if (url is null)
+        {
+            ShowError(L("Home.ErrorTitle"), L("Error.InvalidLink"));
+            return;
+        }
 
         _analyzeInProgress = true;
         ErrorBar.IsOpen = false;
@@ -209,9 +227,10 @@ public sealed partial class HomePage : Page
         AnalyzingRing.IsActive = true;
         AnalyzeButton.IsEnabled = false;
 
-        string cookiesPath = "";
-        using var speculativeCts = new CancellationTokenSource();
+        var cookiesPath = "";
+        var speculativeCts = new CancellationTokenSource();
         Task<AnalyzeResult>? speculative = null;
+        Task<AnalyzeResult> StartYtDlp() => Task.Run(() => _ytDlp.AnalyzeAsync(url, cookiesPath, speculativeCts.Token));
         try
         {
             // Facebook and X post links are only known to be photo posts after their page is fetched; a
@@ -220,63 +239,75 @@ public sealed partial class HomePage : Page
             if (FacebookPostService.IsPostUrl(url) || XPostService.IsPostUrl(url))
             {
                 cookiesPath = await AppSettingsService.Instance.AcquireCookiesFileAsync();
-                speculative = _ytDlp.AnalyzeAsync(url, cookiesPath, speculativeCts.Token);
+                speculative = StartYtDlp();
             }
 
             // TikTok photo posts (yt-dlp only extracts their audio), Facebook / Instagram photo posts and
             // stories (photos unsupported / login-only in yt-dlp) never reach yt-dlp — they get the
             // pick-and-save gallery instead.
-            MediaGalleryPost? galleryPost;
+            MediaGalleryPost? galleryPost = null;
+            Exception? pageError = null;
             try
             {
-                galleryPost = await TryFetchGalleryPostAsync(url);
+                galleryPost = await Task.Run(() => TryFetchGalleryPostAsync(url));
             }
-            catch
+            catch (Exception ex) when (!_galleryDownloading && (speculative is not null || InstagramPostService.IsPostUrl(url)))
             {
-                AbandonSpeculative(speculative, speculativeCts);
-                throw;
+                pageError = ex; // the post may still be a video yt-dlp can get
             }
             if (galleryPost is not null)
             {
-                AbandonSpeculative(speculative, speculativeCts);
                 ShowGalleryPost(galleryPost);
                 return;
             }
 
             // YouTube never gets cookies (yt-dlp skips them there) — don't decrypt / write cookies.txt for it.
-            if (speculative is null && YtDlpService.NeedsCookies(url))
+            if (cookiesPath.Length == 0 && YtDlpService.NeedsCookies(url))
                 cookiesPath = await AppSettingsService.Instance.AcquireCookiesFileAsync();
 
-            if (speculative is not null)
+            if (speculative is not null || pageError is not null)
             {
-                ShowAnalyzeResult(await speculative);
+                speculative ??= StartYtDlp();
+                try
+                {
+                    ShowAnalyzeResult(await speculative);
+                }
+                catch (Exception ytDlpError) when (pageError is not null)
+                {
+                    throw ErrorMessages.MoreUseful(pageError, ytDlpError);
+                }
             }
             else if (YtDlpService.LooksLikeSingleVideoUrl(url))
             {
                 // Fast single-video path: ONE full dump (~4s). Paint the card from oEmbed (~0.2s) while it runs.
                 _currentVideo = null;
                 _previewActive = true;
-                var dumpTask = _ytDlp.AnalyzeVideoAsync(url, cookiesPath);
+                var dumpTask = Task.Run(() => _ytDlp.AnalyzeVideoAsync(url, cookiesPath));
                 _ = TryPaintYouTubePreviewAsync(url);
-                var video = await dumpTask;
-                FinishVideoOptions(video);
+                FinishVideoOptions(await dumpTask);
             }
             else
             {
                 // Ambiguous / playlist URL: probe first to detect a playlist, then populate.
-                ShowAnalyzeResult(await _ytDlp.AnalyzeAsync(url, cookiesPath));
+                ShowAnalyzeResult(await StartYtDlp());
             }
         }
         catch (Exception ex)
         {
             HidePreviewOnError();
-            ErrorBar.Message = ex.Message;
-            ErrorBar.Title = L("Home.ErrorTitle");
-            ErrorBar.IsOpen = true;
+            ShowError(L("Home.ErrorTitle"), ErrorMessages.Describe(ex));
         }
         finally
         {
-            if (!string.IsNullOrEmpty(cookiesPath)) AppSettingsService.Instance.ReleaseCookiesFile();
+            // An analysis that is no longer needed is stopped; its cookie file goes once yt-dlp has let go of it.
+            speculativeCts.Cancel();
+            var lease = cookiesPath;
+            _ = (speculative ?? Task.CompletedTask).ContinueWith(t =>
+            {
+                _ = t.Exception;
+                AppSettingsService.Instance.ReleaseCookiesFile(lease);
+            }, TaskScheduler.Default);
+
             AnalyzingRing.IsActive = false;
             AnalyzeButton.IsEnabled = true;
             _analyzeInProgress = false;
@@ -295,14 +326,6 @@ public sealed partial class HomePage : Page
         {
             FinishVideoOptions(video);
         }
-    }
-
-    /// <summary>Kills a speculative yt-dlp analysis whose result is no longer needed and observes its outcome.</summary>
-    private static void AbandonSpeculative(Task<AnalyzeResult>? speculative, CancellationTokenSource cts)
-    {
-        if (speculative is null) return;
-        try { cts.Cancel(); } catch (ObjectDisposedException) { }
-        _ = speculative.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
     }
 
     // ─── Playlist ─────────────────────────────────────────────────────────────

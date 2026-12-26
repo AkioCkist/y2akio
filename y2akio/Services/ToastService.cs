@@ -17,6 +17,7 @@ public static class ToastService
 
     public static Action<string>? Log { get; set; }
 
+    private static readonly object RegisterGate = new();
     private static bool _registered;
 
     public static void ShowDownloadComplete(string title, string savedPath)
@@ -32,7 +33,7 @@ public static class ToastService
             // Xây dựng XML thủ công để ép Windows mở Protocol trực tiếp 
             // (Tự động mở File Explorer, không mở app)
             string xml = $@"
-<toast activationType=""protocol"" launch=""{folderUri}"">
+<toast activationType=""protocol"" launch=""{SecurityElement.Escape(folderUri)}"">
     <visual>
         <binding template=""ToastGeneric"">
             <text>Download complete</text>
@@ -75,9 +76,21 @@ public static class ToastService
         }
     }
 
+    /// <summary>
+    /// Registers the app with Windows' notification platform. Touches registry, disk and COM, so at startup it
+    /// runs in the background; a notification that comes earlier waits for it here.
+    /// </summary>
     public static void EnsureRegistered()
     {
-        if (_registered) return;
+        if (Helpers.AppPaths.IsCustom) return;
+        lock (RegisterGate)
+        {
+            if (!_registered) Register();
+        }
+    }
+
+    private static void Register()
+    {
         try
         {
             var exePath = Environment.ProcessPath ?? Assembly.GetEntryAssembly()?.Location;
@@ -94,22 +107,32 @@ public static class ToastService
                 key.SetValue("IconUri", exePath, RegistryValueKind.String);
                 key.SetValue("ShellExecute", "\"" + exePath + "\"");
                 key.SetValue("ToastActivatorCLSID", ActivatorClsid);
+
+                // 2) Start-menu shortcut, unless an earlier start already made it for this exe.
+                var lnkPath = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Y2Akio", "Y2Akio Media Downloader.lnk");
+                if (key.GetValue("ShortcutFor") as string != exePath || !File.Exists(lnkPath))
+                {
+                    try
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(lnkPath)!);
+                        ShortcutHelper.Create(lnkPath, exePath, AppUserModelId);
+                        key.SetValue("ShortcutFor", exePath);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        Log?.Invoke($"Toast: {ex.Message}"); // notifications can still work without it
+                    }
+                }
             }
 
-            // 2) Sửa COM activator server: File .exe bắt buộc phải dùng LocalServer32
+            // 3) Sửa COM activator server: File .exe bắt buộc phải dùng LocalServer32
             using (var clsidKey = Registry.CurrentUser.CreateSubKey(@"Software\Classes\CLSID\" + ActivatorClsid))
             {
                 clsidKey.SetValue("", "Y2Akio NotificationActivator");
                 using var serverKey = clsidKey.CreateSubKey("LocalServer32");
                 serverKey.SetValue("", exePath);
             }
-
-            // 3) Start-menu shortcut
-            var startMenuDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Y2Akio");
-            Directory.CreateDirectory(startMenuDir);
-            var lnkPath = Path.Combine(startMenuDir, "Y2Akio Media Downloader.lnk");
-            ShortcutHelper.Create(lnkPath, exePath, AppUserModelId);
 
             // 4) Register
             AppNotificationManager.Default.Register();

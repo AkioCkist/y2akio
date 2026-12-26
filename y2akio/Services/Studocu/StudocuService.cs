@@ -53,8 +53,7 @@ public static class StudocuService
         "--disable-renderer-backgrounding --disable-backgrounding-occluded-windows";
 
     /// <summary>Folder for the embedded browser's profile (cookies, cache), so a Studocu sign-in is kept.</summary>
-    public static string UserDataFolder => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Y2Akio", "WebView2");
+    public static string UserDataFolder => Helpers.AppPaths.File("WebView2");
 
     private static async Task<JsonElement> EvalAsync(CoreWebView2 web, string expression)
     {
@@ -134,7 +133,7 @@ public static class StudocuService
                 {
                     ct.ThrowIfCancellationRequested();
                     var chunkJson = await web.CallDevToolsProtocolMethodAsync(
-                        "IO.read", JsonSerializer.Serialize(new { handle, size = 4 * 1024 * 1024 }));
+                        "IO.read", $$"""{"handle":"{{JsonEncodedText.Encode(handle)}}","size":{{4 * 1024 * 1024}}}""");
                     using var chunk = JsonDocument.Parse(chunkJson);
                     var root = chunk.RootElement;
                     var data = root.GetProperty("data").GetString() ?? "";
@@ -145,7 +144,7 @@ public static class StudocuService
                     if (root.TryGetProperty("eof", out var eof) && eof.ValueKind == JsonValueKind.True) break;
                 }
             }
-            await web.CallDevToolsProtocolMethodAsync("IO.close", JsonSerializer.Serialize(new { handle }));
+            await web.CallDevToolsProtocolMethodAsync("IO.close", $$"""{"handle":"{{JsonEncodedText.Encode(handle)}}"}""");
             File.Move(temp, outputPath, overwrite: true);
             return pages;
         }

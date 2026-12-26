@@ -10,6 +10,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using y2akio.Models;
+using y2akio.Services.Net;
 
 namespace y2akio.Services;
 
@@ -31,39 +32,56 @@ public partial class YtDlpService
 
         var flatJson = await RunDumpJsonAsync(url, flat: true, cookiesPath, ct);
 
+        string next;
         using (var doc = JsonDocument.Parse(flatJson))
         {
             var root = doc.RootElement;
-            if (root.TryGetProperty("entries", out var entriesEl)
-                && entriesEl.ValueKind == JsonValueKind.Array
-                && entriesEl.GetArrayLength() > 1)
+            if (root.TryGetProperty("entries", out _))
             {
                 var playlist = PlaylistInfo.FromFlatJson(root, url);
-                return new AnalyzeResult { IsPlaylist = true, Playlist = playlist };
-            }
+                if (playlist.Entries.Count == 0) throw new InvalidOperationException(LocalizationService.Get("Error.EmptyPlaylist"));
+                if (playlist.Entries.Count > 1) return new AnalyzeResult { IsPlaylist = true, Playlist = playlist };
 
+                // A list of one is that one video (some sites wrap every video in a playlist).
+                if (playlist.Entries[0].AnalyzedVideo is { } only) return new AnalyzeResult { IsPlaylist = false, Video = only };
+                next = playlist.Entries[0].Url;
+            }
             // --flat-playlist only stops yt-dlp from resolving *playlist entries*; on a single video
             // (TikTok, Facebook, Instagram, X, Vimeo, ...) it already ran the full extractor and the
             // probe carries the complete formats list. Reuse it instead of a second full extraction.
-            if (!root.TryGetProperty("entries", out _)
-                && root.TryGetProperty("formats", out var formatsEl)
-                && formatsEl.ValueKind == JsonValueKind.Array
-                && formatsEl.GetArrayLength() > 0)
+            else if (HasFormats(root))
             {
                 return new AnalyzeResult { IsPlaylist = false, Video = VideoInfo.FromJson(flatJson, url) };
             }
+            else
+            {
+                next = url;
+            }
         }
 
-        var video = await AnalyzeVideoAsync(url, cookiesPath, ct);
-        return new AnalyzeResult { IsPlaylist = false, Video = video };
+        return new AnalyzeResult { IsPlaylist = false, Video = await AnalyzeVideoAsync(next, cookiesPath, ct) };
     }
+
+    private static bool HasFormats(JsonElement info) =>
+        info.TryGetProperty("formats", out var formats) && formats.ValueKind == JsonValueKind.Array && formats.GetArrayLength() > 0;
 
     /// <summary>Runs a full (non-flat) `yt-dlp --dump-single-json <url>` for one specific video, formats included.</summary>
     /// <param name="cookiesPath">Netscape cookies.txt path for login-gated sites (X/Twitter, ...). Null/empty = no cookies.</param>
-    public async Task<VideoInfo> AnalyzeVideoAsync(string url, string? cookiesPath = null, CancellationToken ct = default)
+    public async Task<VideoInfo> AnalyzeVideoAsync(string url, string? cookiesPath = null, CancellationToken ct = default) =>
+        VideoInfo.FromJson(await DumpSingleVideoAsync(url, cookiesPath, ct), url);
+
+    /// <summary>Info JSON of exactly one video: a site that wraps it in a playlist anyway is unwrapped to its first playable entry.</summary>
+    private async Task<string> DumpSingleVideoAsync(string url, string? cookiesPath, CancellationToken ct)
     {
         var json = await RunDumpJsonAsync(url, flat: false, cookiesPath, ct);
-        return VideoInfo.FromJson(json, url);
+        using var doc = JsonDocument.Parse(json);
+        if (!doc.RootElement.TryGetProperty("entries", out var entries) || entries.ValueKind != JsonValueKind.Array) return json;
+
+        foreach (var entry in entries.EnumerateArray())
+        {
+            if (entry.ValueKind == JsonValueKind.Object && HasFormats(entry)) return entry.GetRawText();
+        }
+        throw new InvalidOperationException(LocalizationService.Get("Error.EmptyPlaylist"));
     }
 
     /// <summary>
@@ -78,10 +96,10 @@ public partial class YtDlpService
             if (!IsYouTubeUrl(url)) return null;
 
             var endpoint = $"https://www.youtube.com/oembed?url={Uri.EscapeDataString(url)}&format=json";
-            using var response = await _http.GetAsync(endpoint, ct);
-            if (!response.IsSuccessStatusCode) return null;
+            var response = await MediaGalleryService.SendAsync(() => new HttpRequestMessage(HttpMethod.Get, endpoint), ct);
+            if (!response.IsSuccess) return null;
 
-            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            using var doc = JsonDocument.Parse(response.Body);
             var root = doc.RootElement;
             string GetStr(string name) =>
                 root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
@@ -96,30 +114,51 @@ public partial class YtDlpService
         }
     }
 
+    /// <summary>Longest one analysis may take, retries included. A hung site must not leave the page "analyzing" forever.</summary>
+    private static readonly TimeSpan AnalyzeTimeout = TimeSpan.FromMinutes(3);
+    private const int AnalyzeNetworkRetries = 2;
+
     private async Task<string> RunDumpJsonAsync(string url, bool flat, string? cookiesPath, CancellationToken ct)
     {
         url = NormalizeUrl(url);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(AnalyzeTimeout);
 
-        string lastError = "";
-        foreach (var attemptArgs in AttemptArgs(url, cookiesPath))
+        var lastError = "";
+        try
         {
-            var args = new StringBuilder()
-                .Append("--dump-single-json --no-warnings ")
-                .Append(flat ? "--flat-playlist --playlist-items 1-500 " : "--no-playlist ")
-                .Append(FfmpegLocationArg())
-                .Append(JsRuntimeArg())
-                .Append(ImpersonateArg(url))
-                .Append(attemptArgs)
-                .Append($"\"{url}\"");
+            await ResilientDns.Shared.ProbeAsync(url, timeout.Token);
+            foreach (var attemptArgs in AttemptArgs(url, cookiesPath))
+            {
+                var args = new StringBuilder()
+                    .Append("--dump-single-json --no-warnings --socket-timeout 15 ")
+                    .Append(flat ? "--flat-playlist --playlist-items 1-500 " : "--no-playlist ")
+                    .Append(FfmpegLocationArg())
+                    .Append(JsRuntimeArg())
+                    .Append(ImpersonateArg(url))
+                    .Append(attemptArgs)
+                    .Append($"\"{url}\"")
+                    .ToString();
 
-            var (stdout, stderr, exitCode) = await RunProcessAsync(args.ToString(), ct);
-            lastError = stderr;
-            if (exitCode == 0 && !string.IsNullOrWhiteSpace(stdout)) return stdout;
-            if (!IsRetryable(url, lastError)) break;
+                for (var retry = 0; ; retry++)
+                {
+                    var (stdout, stderr, exitCode) = await RunProcessAsync(args, timeout.Token);
+                    lastError = stderr;
+                    if (exitCode == 0 && stdout.AsSpan().TrimStart().StartsWith("{")) return stdout;
+                    if (retry >= AnalyzeNetworkRetries || !NetworkErrors.IsTransient(stderr)) break;
+
+                    if (NetworkErrors.IsDnsFailure(stderr)) ResilientDns.Shared.MarkSystemUnhealthy(); // the next run goes through the local proxy
+                    await Task.Delay(TimeSpan.FromSeconds(0.5 + retry), timeout.Token);
+                }
+                if (!IsRetryable(url, lastError)) break;
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw lastError.Length > 0 ? new YtDlpException(lastError) : new TimeoutException($"{new Uri(url).Host} did not answer in time.");
         }
 
-        throw new InvalidOperationException(
-            string.IsNullOrWhiteSpace(lastError) ? "yt-dlp failed to analyze this link." : lastError.Trim());
+        throw new YtDlpException(lastError);
     }
 
     /// <summary>
@@ -242,9 +281,11 @@ public partial class YtDlpService
     /// ("Unsupported URL"), even with valid cookies. But the story ID is the video ID, and the
     /// extractor *does* handle `watch/?v=&lt;id&gt;` — so rewrite story links to that form
     /// before passing them on. (Anonymous story links also just redirect to login.php.)
+    /// Quotes are escaped because the result is placed inside a quoted command-line argument.
     /// </summary>
     private static string NormalizeUrl(string url)
     {
+        url = url.Replace("\"", "%22").TrimEnd('\\'); // a trailing backslash would escape the closing quote
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return url;
         if (!uri.Host.EndsWith("facebook.com", StringComparison.OrdinalIgnoreCase)) return url;
         if (!uri.AbsolutePath.StartsWith("/stories/", StringComparison.OrdinalIgnoreCase)) return url;
@@ -254,11 +295,4 @@ public partial class YtDlpService
 
         return $"{uri.Scheme}://{uri.Host}/watch/?v={segments[1]}";
     }
-
-    /// <summary>
-    /// Downloads according to the given request, reporting progress parsed from yt-dlp's stdout.
-    /// Returns the final saved file path (best-effort — yt-dlp prints it in a "[download] Destination: ..."
-    /// or "[Merger] Merging formats into ..." line).
-    /// </summary>
-    /// <param name="onLogLine">Receives every raw stdout/stderr line (progress, ffmpeg, errors) for a debug log.</param>
 }

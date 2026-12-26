@@ -81,19 +81,20 @@ public class InstagramStoryService
 
     internal static async Task<string> GetApiAsync(string url, string cookieHeader, CancellationToken ct)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
-        request.Headers.TryAddWithoutValidation("X-IG-App-ID", WebAppId);
-        request.Headers.TryAddWithoutValidation("X-Requested-With", "XMLHttpRequest");
-        request.Headers.Referrer = new Uri(Referer);
         var csrf = Regex.Match(cookieHeader, @"(?:^|; )csrftoken=([^;]+)");
-        if (csrf.Success) request.Headers.TryAddWithoutValidation("X-CSRFToken", csrf.Groups[1].Value);
-
-        using var response = await MediaGalleryService.Http.SendAsync(request, ct);
-        if ((int)response.StatusCode == 429)
+        var result = await MediaGalleryService.SendAsync(() =>
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+            request.Headers.TryAddWithoutValidation("X-IG-App-ID", WebAppId);
+            request.Headers.TryAddWithoutValidation("X-Requested-With", "XMLHttpRequest");
+            request.Headers.Referrer = new Uri(Referer);
+            if (csrf.Success) request.Headers.TryAddWithoutValidation("X-CSRFToken", csrf.Groups[1].Value);
+            return request;
+        }, ct);
+        if (result.Status == 429)
             throw new InvalidOperationException("Instagram is rate-limiting requests right now. Wait a few minutes and try again.");
-        response.EnsureSuccessStatusCode();
-        return await response.Content.ReadAsStringAsync(ct);
+        return result.EnsureSuccess().Text;
     }
 
     private static async Task<string> LookupUserIdAsync(string username, string cookieHeader, CancellationToken ct)

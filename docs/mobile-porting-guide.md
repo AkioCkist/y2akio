@@ -301,7 +301,7 @@ requested_formats = [ {format_id:"399", ext:"mp4", protocol:"https"}, {format_id
 - Làm mới URL khi gặp 403: chạy lại dump, **ghi đè info.json** (để yt-dlp ở bước 5 dùng link mới), chạy lại bước 2, lấy format có cùng `format_id`.
 - Chạy engine trên luồng nền, **không** để vòng lặp tải chạy trên luồng UI (bản PC từng suýt mắc lỗi này).
 
-**Code PC:** `Services/YtDlp/YtDlpService.Engine.cs` (`PrefetchWithEngineAsync`, `ResolveDownloadAsync`, `RefreshFormatSourceAsync`, `CleanupEngineFiles`).
+**Code PC:** `Services/YtDlp/YtDlpService.Engine.cs` (`FetchWithEngineAsync`, `FetchTracksAsync`, `ResolveDownloadAsync`, `RefreshFormatSourceAsync`), `YtDlpService.Plan.cs`, `YtDlpService.Finish.cs`.
 
 ---
 

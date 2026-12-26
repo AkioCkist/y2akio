@@ -33,7 +33,7 @@ public class VideoInfo
         get
         {
             var t = System.TimeSpan.FromSeconds(DurationSeconds);
-            return t.Hours > 0 ? $"{t.Hours}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes}:{t.Seconds:00}";
+            return t.TotalHours >= 1 ? $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes}:{t.Seconds:00}";
         }
     }
 

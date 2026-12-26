@@ -69,9 +69,21 @@ See [Architecture](architecture.md) and [Project layout](project-layout.md) befo
 
 ## 6. Validation checklist
 
-There is currently no automated test project in the solution. At minimum:
+Run the automated tests. They need the bundled tools in `y2akio\bin`, use a local server and no internet:
 
-1. Build the architecture you changed.
+```powershell
+dotnet test .\y2akio.Tests
+```
+
+To also analyze and save real links, with the normal DNS and with a simulated broken one:
+
+```powershell
+$env:Y2AKIO_LIVE_URLS = "https://www.youtube.com/watch?v=jNQXAC9IVRw"; dotnet test .\y2akio.Tests --filter LiveTests -l "console;verbosity=detailed"
+```
+
+The tests do not cover the pages. For those, at minimum:
+
+1. Build the architecture you changed. Try Release too: it is trimmed, so reflection-based JSON and built-in COM do not work there.
 2. Launch the app and navigate to every edited page.
 3. For downloader changes, test a single video, audio extraction, and a playlist.
 4. For cookie changes, test import, one authenticated operation, deletion, and app-close cleanup.

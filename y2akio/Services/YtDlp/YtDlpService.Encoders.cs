@@ -27,9 +27,9 @@ public partial class YtDlpService
         {
             "h264" => new[]
             {
-                ("h264_nvenc", "-c:v h264_nvenc -preset p5 -rc vbr -cq 19 -b:v 0"),
-                ("h264_qsv", "-c:v h264_qsv -preset medium -global_quality 20"),
-                ("h264_amf", "-c:v h264_amf -quality quality -rc cqp -qp_i 19 -qp_p 21 -qp_b 23"),
+                ("h264_nvenc", "-c:v h264_nvenc -preset p5 -rc vbr -cq 19 -b:v 0 -pix_fmt yuv420p"),
+                ("h264_qsv", "-c:v h264_qsv -preset medium -global_quality 20 -pix_fmt nv12"),
+                ("h264_amf", "-c:v h264_amf -quality quality -rc cqp -qp_i 19 -qp_p 21 -qp_b 23 -pix_fmt nv12"),
             },
             "hevc" => new[]
             {

@@ -12,12 +12,12 @@ using y2akio.Services.Downloads;
 namespace y2akio.Services;
 
 /// <summary>
-/// Hands plain-HTTP formats to the multi-connection <see cref="SegmentedDownloader"/> and leaves
-/// merging / post-processing to yt-dlp, which skips any format file that already exists.
+/// Hands plain-HTTP formats to the multi-connection <see cref="SegmentedDownloader"/>. What it cannot fetch
+/// (HLS / DASH fragments, cookie-bound files) is left to yt-dlp, which skips any format file that already exists.
 /// </summary>
 public partial class YtDlpService
 {
-    /// <summary>One file yt-dlp would download for the request, as resolved by <c>yt-dlp -j</c>.</summary>
+    /// <summary>One file yt-dlp would download for the request, from the analysis or as resolved by <c>yt-dlp -j</c>.</summary>
     private sealed record ResolvedFormat(
         string FormatId,
         string Url,
@@ -26,105 +26,179 @@ public partial class YtDlpService
         long SizeHint,
         bool HasFragments,
         bool NeedsCookies,
-        string TargetPath);
+        string TargetPath,
+        DateTime AvailableAtUtc);
 
     private sealed record ResolvedDownload(string FinalPath, bool Merged, IReadOnlyList<ResolvedFormat> Formats);
 
-    private async Task PrefetchWithEngineAsync(
+    /// <summary>
+    /// Downloads the request's tracks and, when all of them are plain files, assembles the final file.
+    /// Returns the chosen formats, and the result (null = yt-dlp has to finish).
+    /// </summary>
+    private async Task<(ResolvedDownload Plan, FinishedMedia? Done)> FetchWithEngineAsync(
         DownloadRequest req,
         string url,
         string infoPath,
-        string outputTemplate,
         string transcodeArgs,
         DownloadEngineOptions engine,
         IProgress<DownloadProgress> progress,
-        List<string> enginePartials,
         Action<string>? onLogLine,
         CancellationToken ct)
     {
-        var resolved = await ResolveDownloadAsync(req, url, infoPath, outputTemplate, transcodeArgs, ct);
+        using var doc = JsonDocument.Parse(await File.ReadAllBytesAsync(infoPath, ct));
+        var info = doc.RootElement;
+        var work = Path.GetDirectoryName(infoPath)!;
 
-        if (resolved.Merged && File.Exists(resolved.FinalPath))
-            return; // finished earlier; yt-dlp reports "already downloaded" and re-runs post-processing
+        var local = PlanLocally(info, req, work);
+        var plan = local ?? await ResolveDownloadAsync(req, url, infoPath, transcodeArgs, ct);
+        var embed = req.ThumbnailMode == "embed" && CanHoldThumbnail(req);
+        var thumbnail = embed || req.ThumbnailMode == "save"
+            ? FetchThumbnailAsync(info, work, ct)
+            : Task.FromResult<(string Path, string Url)?>(null);
+        // Converted while the tracks are still downloading, so it costs no extra time.
+        var cover = embed ? PrepareCoverAsync(thumbnail, work, ct) : Task.FromResult<string?>(null);
 
-        var eligible = resolved.Formats.Where(f => IsEngineEligible(f, out _)).ToList();
-        foreach (var f in resolved.Formats.Except(eligible))
+        var complete = await FetchTracksAsync(plan, req, url, infoPath, transcodeArgs, engine, progress, onLogLine, ct);
+        var found = await thumbnail;
+        if (found is null && (embed || req.ThumbnailMode == "save")) onLogLine?.Invoke("[engine] no thumbnail could be loaded.");
+        var done = complete && local is not null
+            ? await FinishInOnePassAsync(req, info, plan, await cover, progress, onLogLine, ct)
+            : null;
+        if (done is null && found is not null)
+            await KeepOnlyThumbnailAsync(infoPath, found.Value.Url, ct);
+        return (plan, done);
+    }
+
+    /// <summary>Fetches the plan's plain-HTTP files side by side. True when that was all of them.</summary>
+    private async Task<bool> FetchTracksAsync(
+        ResolvedDownload plan, DownloadRequest req, string url, string infoPath, string transcodeArgs,
+        DownloadEngineOptions engine, IProgress<DownloadProgress> progress, Action<string>? onLogLine, CancellationToken ct)
+    {
+        if (plan.Merged && File.Exists(plan.FinalPath))
+            return false; // merged by an earlier run; yt-dlp only repeats the post-processing
+
+        var eligible = plan.Formats.Where(f => IsEngineEligible(f, out _)).ToList();
+        foreach (var f in plan.Formats.Except(eligible))
         {
             IsEngineEligible(f, out var why);
             onLogLine?.Invoke($"[engine] format {f.FormatId}: {why} — yt-dlp downloads it.");
         }
-        if (eligible.Count == 0) return;
+        if (eligible.Count == 0) return false;
 
         // Overall progress across the files (video + audio), weighted by size when yt-dlp knows it.
-        var sizes = eligible.ToDictionary(f => f.FormatId, f => Math.Max(f.SizeHint, 0));
-        long doneBytes = 0;
+        var main = eligible.MaxBy(f => f.SizeHint)!;
+        var latest = eligible.ToDictionary(f => f, f => Sized(0, Math.Max(f.SizeHint, 0)));
+        var gate = new object();
+        // Google's limit counts for all files together.
+        var limit = eligible.Any(f => IsGoogleVideo(f.Url)) ? Math.Min(engine.MaxConnections, MaxGoogleVideoConnections) : engine.MaxConnections;
+        var pool = new ConnectionPool(Math.Max(1, limit));
+        using var refreshing = new SemaphoreSlim(1, 1);
+        var refreshedAt = DateTime.MinValue;
 
-        foreach (var format in eligible)
+        await Task.WhenAll(eligible.Select(FetchAsync));
+
+        // Bytes are in; what follows is merging / converting. Say so instead of a frozen "100%".
+        progress.Report(new DownloadProgress { Percent = 99.9, StatusText = LocalizationService.Get("Downloads.Phase.Processing") });
+        return eligible.Count == plan.Formats.Count;
+
+        static SegmentedProgress Sized(long downloaded, long total) => new(downloaded, total, 0, null, 0, Array.Empty<SegmentSnapshot>());
+
+        async Task FetchAsync(ResolvedFormat format)
         {
-            ct.ThrowIfCancellationRequested();
-
             if (File.Exists(format.TargetPath) && !DownloadState.Exists(format.TargetPath)
                 && (format.SizeHint <= 0 || new FileInfo(format.TargetPath).Length == format.SizeHint))
             {
                 onLogLine?.Invoke($"[engine] format {format.FormatId}: already on disk.");
-                doneBytes += sizes[format.FormatId];
-                continue;
+                lock (gate) latest[format] = Sized(format.SizeHint, format.SizeHint);
+                return;
             }
 
-            var connections = IsGoogleVideo(format.Url)
-                ? Math.Min(engine.MaxConnections, MaxGoogleVideoConnections)
-                : engine.MaxConnections;
+            // The sound is a tenth of the picture: it gets a small share, and the picture takes that over afterwards.
+            var connections = format == main ? limit : Math.Max(1, limit / 3);
             var resuming = DownloadState.Exists(format.TargetPath);
             onLogLine?.Invoke($"[engine] format {format.FormatId}: {(resuming ? "resuming" : "downloading")} with up to {connections} connections → {Path.GetFileName(format.TargetPath)}");
-
-            enginePartials.Add(format.TargetPath);
-            engine.OnPartialFile?.Invoke(format.TargetPath);
-
-            var baseDone = doneBytes;
-            var segmentProgress = new InlineProgress<SegmentedProgress>(p =>
-            {
-                if (p.Total > 0) sizes[format.FormatId] = p.Total;
-                var total = sizes.Values.Sum();
-                var downloaded = baseDone + p.Downloaded;
-                var percent = total > 0 ? Math.Min(99.9, downloaded * 100.0 / total) : 0;
-                progress.Report(new DownloadProgress
-                {
-                    Percent = percent,
-                    StatusText = FormatEngineStatus(downloaded, total, p),
-                    BytesPerSecond = p.BytesPerSecond,
-                    DownloadedBytes = downloaded,
-                    TotalBytes = total,
-                    Eta = p.Eta,
-                    Connections = p.ActiveConnections,
-                    Segments = p.Segments,
-                    SegmentsTotal = p.Total,
-                });
-            });
 
             var downloader = new SegmentedDownloader(new SegmentedDownloadOptions
             {
                 MaxConnections = connections,
+                Pool = pool,
                 RateLimiters = engine.RateLimiters,
             });
-
-            var formatId = format.FormatId;
             await downloader.DownloadAsync(
                 new DownloadSource(format.Url, format.Headers),
                 format.TargetPath,
-                segmentProgress,
-                refreshSource: async token =>
-                {
-                    onLogLine?.Invoke($"[engine] format {formatId}: link expired, fetching a fresh one...");
-                    return await RefreshFormatSourceAsync(req, url, infoPath, outputTemplate, transcodeArgs, formatId, token);
-                },
+                new DirectProgress<SegmentedProgress>(p => Report(format, p)),
+                refreshSource: token => RefreshAsync(format, token),
                 ct);
-
-            doneBytes += sizes[format.FormatId] > 0 ? sizes[format.FormatId] : new FileInfo(format.TargetPath).Length;
             onLogLine?.Invoke($"[engine] format {format.FormatId}: done.");
         }
 
-        // Bytes are in; yt-dlp now starts up to merge / post-process. Say so instead of a frozen "100%".
-        progress.Report(new DownloadProgress { Percent = 99.9, StatusText = LocalizationService.Get("Downloads.Phase.Processing") });
+        void Report(ResolvedFormat format, SegmentedProgress p)
+        {
+            DownloadProgress report;
+            lock (gate)
+            {
+                latest[format] = p;
+                var all = latest.Values;
+                var total = all.Sum(x => Math.Max(x.Total, 0));
+                var downloaded = all.Sum(x => x.Downloaded);
+                var speed = all.Where(x => x.ActiveConnections > 0).Sum(x => x.BytesPerSecond);
+                TimeSpan? eta = speed > 0 && total > downloaded ? TimeSpan.FromSeconds((total - downloaded) / speed) : null;
+                var sum = new SegmentedProgress(downloaded, total, speed, eta, all.Sum(x => x.ActiveConnections), latest[main].Segments);
+                report = new DownloadProgress
+                {
+                    Percent = total > 0 ? Math.Min(99.9, downloaded * 100.0 / total) : 0,
+                    StatusText = FormatEngineStatus(downloaded, total, sum),
+                    BytesPerSecond = speed,
+                    DownloadedBytes = downloaded,
+                    TotalBytes = total,
+                    Eta = eta,
+                    Connections = sum.ActiveConnections,
+                    Segments = sum.Segments, // the bar shows the largest file
+                    SegmentsTotal = latest[main].Total,
+                };
+            }
+            progress.Report(report);
+        }
+
+        // Both files' links expire together: the second one waits and uses the first one's result.
+        async Task<DownloadSource?> RefreshAsync(ResolvedFormat format, CancellationToken token)
+        {
+            if (refreshedAt == DateTime.MinValue && await WaitUntilUsableAsync(format, File.GetLastWriteTimeUtc(infoPath), token))
+                return new DownloadSource(format.Url, format.Headers);
+
+            await refreshing.WaitAsync(token);
+            try
+            {
+                var extract = DateTime.UtcNow - refreshedAt > TimeSpan.FromMinutes(1);
+                if (extract) onLogLine?.Invoke("[engine] links expired, fetching fresh ones...");
+                var source = await RefreshFormatSourceAsync(req, url, infoPath, transcodeArgs, format.FormatId, extract, token);
+                if (extract) refreshedAt = DateTime.UtcNow;
+                return source;
+            }
+            finally
+            {
+                refreshing.Release();
+            }
+        }
+    }
+
+    /// <summary>
+    /// YouTube's links answer 403 for the first seconds after the analysis (the time an ad would take). Extracting
+    /// the link again takes longer than waiting for them. False = the link really does not work.
+    /// </summary>
+    private static async Task<bool> WaitUntilUsableAsync(ResolvedFormat format, DateTime analyzedAtUtc, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        if (now - analyzedAtUtc > TimeSpan.FromMinutes(1)) return false;
+        var announced = format.AvailableAtUtc + TimeSpan.FromSeconds(1);
+        var deadline = announced > now + TimeSpan.FromSeconds(20) || announced < now + TimeSpan.FromSeconds(2) ? now + TimeSpan.FromSeconds(2) : announced;
+        while (true)
+        {
+            await Task.Delay(400, ct);
+            if (await SegmentedDownloader.IsReachableAsync(new DownloadSource(format.Url, format.Headers), ct)) return true;
+            if (DateTime.UtcNow >= deadline) return false;
+        }
     }
 
     /// <summary>googlevideo answers 403 when one client opens too many parallel connections.</summary>
@@ -149,17 +223,19 @@ public partial class YtDlpService
     /// <c>&lt;name&gt;.f&lt;id&gt;.&lt;ext&gt;</c> before merging, exactly like yt-dlp itself.
     /// </summary>
     private async Task<ResolvedDownload> ResolveDownloadAsync(
-        DownloadRequest req, string url, string infoPath, string outputTemplate, string transcodeArgs, CancellationToken ct)
+        DownloadRequest req, string url, string infoPath, string transcodeArgs, CancellationToken ct)
     {
-        var args = "-j --no-warnings " + BuildDownloadArgs(req, $"--load-info-json \"{infoPath}\" ", outputTemplate, CookiesArg(req.CookiesPath, url), transcodeArgs);
-        var (stdout, stderr, exitCode) = await RunProcessAsync(args, ct);
+        var work = Path.GetDirectoryName(infoPath)!;
+        var args = "-j --no-warnings " + BuildDownloadArgs(
+            req, $"--load-info-json \"{InfoFileName}\"", CookiesArg(req.CookiesPath, url), plan: null, transcodeArgs, engine: null, Extras.All);
+        var (stdout, stderr, exitCode) = await RunProcessAsync(args, ct, workingDirectory: work);
         if (exitCode != 0 || string.IsNullOrWhiteSpace(stdout))
-            throw new InvalidOperationException("Could not resolve formats: " + FirstLine(stderr));
+            throw new YtDlpException(stderr);
 
         using var doc = JsonDocument.Parse(stdout);
         var root = doc.RootElement;
-        var finalPath = GetString(root, "filename") ?? GetString(root, "_filename")
-            ?? throw new InvalidOperationException("yt-dlp did not report a file name.");
+        var finalPath = Path.Combine(work, GetString(root, "filename") ?? GetString(root, "_filename")
+            ?? throw new InvalidOperationException("yt-dlp did not report a file name."));
 
         var formats = new List<ResolvedFormat>();
         if (root.TryGetProperty("requested_formats", out var requested) && requested.ValueKind == JsonValueKind.Array)
@@ -179,7 +255,7 @@ public partial class YtDlpService
         return new ResolvedDownload(finalPath, false, formats);
     }
 
-    private static ResolvedFormat ToResolved(JsonElement f, string target)
+    private static Dictionary<string, string> ReadHeaders(JsonElement f)
     {
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (f.TryGetProperty("http_headers", out var h) && h.ValueKind == JsonValueKind.Object)
@@ -189,7 +265,11 @@ public partial class YtDlpService
                 if (p.Value.ValueKind == JsonValueKind.String) headers[p.Name] = p.Value.GetString() ?? "";
             }
         }
+        return headers;
+    }
 
+    private static ResolvedFormat ToResolved(JsonElement f, string target)
+    {
         // Exact size only: filesize_approx is not good enough to tell a complete file from a truncated one.
         long size = 0;
         if (f.TryGetProperty("filesize", out var fs) && fs.ValueKind == JsonValueKind.Number) size = (long)fs.GetDouble();
@@ -198,65 +278,35 @@ public partial class YtDlpService
             GetString(f, "format_id") ?? "",
             GetString(f, "url") ?? "",
             GetString(f, "protocol") ?? "",
-            headers,
+            ReadHeaders(f),
             size,
             f.TryGetProperty("fragments", out var frags) && frags.ValueKind == JsonValueKind.Array,
             !string.IsNullOrWhiteSpace(GetString(f, "cookies")),
-            target);
-    }
-
-    /// <summary>Re-extracts the link (signed URLs expired), refreshes the cached info JSON, and returns the same format's new URL.</summary>
-    private async Task<DownloadSource?> RefreshFormatSourceAsync(
-        DownloadRequest req, string url, string infoPath, string outputTemplate, string transcodeArgs, string formatId, CancellationToken ct)
-    {
-        try
-        {
-            var json = await RunDumpJsonAsync(req.Url, flat: false, req.CookiesPath, ct);
-            await File.WriteAllTextAsync(infoPath, json, new UTF8Encoding(false), ct);
-            var resolved = await ResolveDownloadAsync(req, url, infoPath, outputTemplate, transcodeArgs, ct);
-            var match = resolved.Formats.FirstOrDefault(f => f.FormatId == formatId);
-            return match is null ? null : new DownloadSource(match.Url, match.Headers);
-        }
-        catch (OperationCanceledException) { throw; }
-        catch
-        {
-            return null;
-        }
+            target,
+            f.TryGetProperty("available_at", out var at) && at.ValueKind == JsonValueKind.Number
+                ? DateTime.UnixEpoch.AddSeconds(at.GetDouble()) : DateTime.MinValue);
     }
 
     /// <summary>
-    /// After a successful run: drop resume files, and per-format files yt-dlp did not consume (it
-    /// deletes the ones it merged; leftovers mean it downloaded the format itself under another name).
+    /// Returns the format's URL from the info JSON, after extracting the link again and refreshing that file when
+    /// <paramref name="extract"/> is set (signed URLs expired).
     /// </summary>
-    private static void CleanupEngineFiles(IEnumerable<string> targets, string? finalPath)
+    private async Task<DownloadSource?> RefreshFormatSourceAsync(
+        DownloadRequest req, string url, string infoPath, string transcodeArgs, string formatId, bool extract, CancellationToken ct)
     {
-        foreach (var target in targets)
+        try
         {
-            DownloadState.Delete(target);
-            // Only delete leftovers when the final file is known to exist; otherwise the "leftover"
-            // might be the result itself.
-            if (finalPath is null || !File.Exists(finalPath)) continue;
-            try
-            {
-                if (File.Exists(target) && !string.Equals(Path.GetFullPath(target), Path.GetFullPath(finalPath), StringComparison.OrdinalIgnoreCase))
-                    File.Delete(target);
-            }
-            catch { /* best-effort */ }
+            if (extract) await WriteInfoAsync(infoPath, await DumpSingleVideoAsync(req.Url, req.CookiesPath, ct), ct);
+            using var doc = JsonDocument.Parse(await File.ReadAllBytesAsync(infoPath, ct));
+            var resolved = PlanLocally(doc.RootElement, req, Path.GetDirectoryName(infoPath)!)
+                ?? await ResolveDownloadAsync(req, url, infoPath, transcodeArgs, ct);
+            var match = resolved.Formats.FirstOrDefault(f => f.FormatId == formatId);
+            return match is null ? null : new DownloadSource(match.Url, match.Headers);
         }
-    }
-
-    /// <summary>yt-dlp failures worth simply running again (it resumes .part files and fragments).</summary>
-    private static bool IsTransientNetworkError(string stderr)
-    {
-        if (string.IsNullOrWhiteSpace(stderr)) return false;
-        string[] markers =
+        catch (Exception ex) when (ex is InvalidOperationException && !ErrorMessages.IsRetryable(ex))
         {
-            "timed out", "Connection reset", "Connection aborted", "Connection refused", "Remote end closed",
-            "IncompleteRead", "HTTP Error 500", "HTTP Error 502", "HTTP Error 503", "HTTP Error 504",
-            "getaddrinfo failed", "Temporary failure in name resolution", "No route to host",
-            "Network is unreachable", "giving up after", "Unable to download video data",
-        };
-        return markers.Any(m => stderr.Contains(m, StringComparison.OrdinalIgnoreCase));
+            return null;
+        }
     }
 
     private static string FormatEngineStatus(long downloaded, long total, SegmentedProgress p)
@@ -315,17 +365,4 @@ public partial class YtDlpService
 
     private static string? GetString(JsonElement el, string name) =>
         el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
-
-    private static string FirstLine(string? text)
-    {
-        if (string.IsNullOrWhiteSpace(text)) return "unknown error";
-        var line = text.Trim().Split('\n')[0].Trim();
-        return line.Length > 200 ? line[..200] + "…" : line;
-    }
-
-    /// <summary>IProgress that runs inline on the reporting thread (the caller's Progress&lt;T&gt; marshals to the UI).</summary>
-    private sealed class InlineProgress<T>(Action<T> onReport) : IProgress<T>
-    {
-        public void Report(T value) => onReport(value);
-    }
 }

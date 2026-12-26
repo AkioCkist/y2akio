@@ -33,7 +33,13 @@ y2akio/
 | Path | Responsibility |
 |---|---|
 | `Services/YtDlpService.cs` | `yt-dlp` service composition and executable configuration |
-| `Services/YtDlp/` | Contracts plus focused analysis, download, and child-process partials |
+| `Services/YtDlp/` | Contracts plus focused partials: analysis, format choice (`Plan`), download, engine hand-over, single-pass finishing (`Finish`), encoders, and child processes |
+| `Services/Downloads/` | Multi-connection download engine, resume state, rate limits, shared connections |
+| `Services/Net/` | DNS fallback, retrying HTTP, local proxy for yt-dlp, network error classification |
+| `Services/DownloadQueueService.cs` | Download queue, retries, pause / resume, persistence |
+| `Services/MediaGalleryService.cs` | Saving photo / video posts |
+| `Services/ErrorMessages.cs` | Readable messages for failures |
+| `Services/AppJsonContext.cs` | Source-generated JSON for settings and history |
 | `Services/TikTokPhotoService.cs` | TikTok short-link resolution, post parsing, and image downloads |
 | `Services/ImageResizeService.cs` | Windows Imaging Component decode, scale, and encode pipeline |
 | `Services/AppSettingsService.cs` | Settings persistence and temporary cookie-file lifecycle |
@@ -53,6 +59,10 @@ y2akio/
 | `Models/PlaylistInfo.cs` | Analyze result, playlist entries, and subtitle selection state |
 | `Models/TikTokPhotoPost.cs` | TikTok post and selectable photo items |
 | `Models/DownloadHistoryItem.cs` | Persistent history record and media kind |
+| `Helpers/AppPaths.cs` | Data folder, atomic writes, backup of unreadable files |
+| `Helpers/LinkInput.cs` | Finds and cleans the link in pasted text |
+| `Helpers/FileNames.cs` | Safe file names; never overwrites |
+| `Helpers/ChildProcesses.cs` | Ends yt-dlp / ffmpeg with the app, even after a crash |
 | `Helpers/ThumbnailHelper.cs` | Thumbnail URL to `BitmapImage` conversion |
 | `Helpers/PopupCursorFix.cs` | WinUI popup/drop-down cursor workaround |
 

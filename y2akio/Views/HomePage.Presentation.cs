@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
@@ -20,27 +21,58 @@ namespace y2akio.Views;
 /// <summary>Shared downloader presentation state, logging, and preview helpers.</summary>
 public sealed partial class HomePage : Page
 {
+    private const int MaxLogLines = 400;
+    private readonly ConcurrentQueue<string> _pendingLog = new(); // written from any thread
+    private readonly List<string> _logLines = new();              // UI thread only
+    private int _logFlushQueued;
+
     private void ShowLogPanel()
     {
-        LogTextBlock.Text = "";
+        ClearLog();
         LogPanel.Visibility = Visibility.Visible;
     }
 
-    private void AppendLog(string line)
+    private void ClearLog()
     {
-        // onLogLine is raised on yt-dlp's process thread; UI must be touched on the dispatcher.
-        var text = $"[{DateTime.Now:HH:mm:ss}] {line}\n";
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            LogTextBlock.Text += text;
-            // Keep the newest lines in view.
-            LogScrollViewer.ChangeView(null, LogScrollViewer.ScrollableHeight, null, true);
-        });
+        _pendingLog.Clear();
+        _logLines.Clear();
+        LogTextBlock.Text = "";
     }
 
-    private void ClearLogButton_Click(object sender, RoutedEventArgs e)
+    /// <summary>Adds a line to the log, from any thread. Lines that arrive together are painted together.</summary>
+    private void AppendLog(string line)
     {
-        LogTextBlock.Text = "";
+        _pendingLog.Enqueue($"[{DateTime.Now:HH:mm:ss}] {line}");
+        if (Interlocked.Exchange(ref _logFlushQueued, 1) == 0)
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FlushLog);
+    }
+
+    private void FlushLog()
+    {
+        Interlocked.Exchange(ref _logFlushQueued, 0);
+        while (_pendingLog.TryDequeue(out var line))
+        {
+            // Successive "[download] 12.3% ..." lines replace each other instead of pushing everything else out.
+            if (_logLines.Count > 0 && IsProgressLine(line) && IsProgressLine(_logLines[^1])) _logLines[^1] = line;
+            else _logLines.Add(line);
+        }
+        if (_logLines.Count > MaxLogLines) _logLines.RemoveRange(0, _logLines.Count - MaxLogLines);
+
+        LogTextBlock.Text = string.Join('\n', _logLines);
+        LogScrollViewer.UpdateLayout(); // or ScrollableHeight would still be the one before this text
+        LogScrollViewer.ChangeView(null, LogScrollViewer.ScrollableHeight, null, true);
+    }
+
+    private static bool IsProgressLine(string line) =>
+        line.Contains("[download]", StringComparison.Ordinal) && line.Contains("% of", StringComparison.Ordinal);
+
+    private void ClearLogButton_Click(object sender, RoutedEventArgs e) => ClearLog();
+
+    private void ShowError(string title, string message)
+    {
+        ErrorBar.Title = title;
+        ErrorBar.Message = message;
+        ErrorBar.IsOpen = true;
     }
 
     private void ShowDownloadComplete(string message)
@@ -75,8 +107,7 @@ public sealed partial class HomePage : Page
         VideoTitleText.Text = title;
         UploaderText.Text = uploader;
         DurationText.Text = durationDisplay;
-        if (!string.IsNullOrWhiteSpace(thumbUrl) && Uri.TryCreate(thumbUrl, UriKind.Absolute, out var thumbUri))
-            ThumbnailImage.Source = new BitmapImage(thumbUri);
+        if (Helpers.ThumbnailHelper.ToBitmap(thumbUrl, 960) is { } thumbnail) ThumbnailImage.Source = thumbnail;
 
         OptionsPanel.Visibility = Visibility.Visible;
     }

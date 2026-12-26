@@ -3,27 +3,31 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Net.Http;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using y2akio.Models;
+using y2akio.Services.Net;
 
 namespace y2akio.Services;
 
 /// <summary>
 /// Photos of an X (Twitter) post (<c>x.com/&lt;user&gt;/status/&lt;id&gt;</c>). yt-dlp's twitter extractor
-/// only handles video ("No video could be found in this tweet"), so photo posts are fetched here:
+/// only handles video ("No video could be found in this tweet"), so photo posts are fetched here, from the
+/// first of these that has the post:
 /// <list type="number">
-/// <item>The public embed API (<c>cdn.syndication.twimg.com/tweet-result</c>) — no login, covers
-/// public posts. <c>mediaDetails[]</c> holds photos and video variants.</item>
-/// <item>For posts it won't serve (protected accounts, age-restricted, login-only), X's own web
-/// GraphQL query <c>TweetResultByRestId</c> with the imported cookies (<c>auth_token</c> + <c>ct0</c>).
-/// Its persisted query id rotates with X's web deploys, so a stale id is re-discovered from X's
-/// JS bundles.</item>
+/// <item>X's web GraphQL query <c>TweetResultByRestId</c> with an anonymous guest token, as a browser that
+/// never logged in sends it. Covers public posts without touching the user's cookies.</item>
+/// <item>The embed API (<c>cdn.syndication.twimg.com/tweet-result</c>). It has answered 403 for every post
+/// since late 2026, but costs little to ask in case it returns.</item>
+/// <item>For posts neither will serve (protected accounts, age-restricted), the same GraphQL query
+/// with the imported cookies (<c>auth_token</c> + <c>ct0</c>). Its persisted query id rotates with X's
+/// web deploys, so a stale id is re-discovered from X's JS bundles.</item>
 /// </list>
-/// Photos download in original quality (<c>?name=orig</c>). Video-only posts return null so the
+/// Photos download in original quality (<c>?name=orig</c>). Posts without photos return null so the
 /// caller hands them to yt-dlp (full format choice).
 /// </summary>
 public class XPostService
@@ -51,27 +55,39 @@ public class XPostService
         && StatusRegex.IsMatch(uri.AbsolutePath);
 
     /// <param name="cookiesText">Netscape cookies.txt content; only x.com entries are sent, and only for the logged-in fallback.</param>
-    /// <returns>The post's photos (plus any videos mixed in), or null for a video-only post (left to yt-dlp).</returns>
+    /// <returns>The post's photos (plus any videos mixed in), or null for a post without photos (left to yt-dlp).</returns>
     public async Task<MediaGalleryPost?> FetchPostAsync(string url, string? cookiesText, CancellationToken ct = default)
     {
         var tweetId = StatusRegex.Match(new Uri(url).AbsolutePath).Groups[1].Value;
-
-        // 1) Public embed API.
-        var tweet = await TrySyndicationAsync(tweetId, ct);
-        if (tweet is not null) return ToPost(tweet, tweetId);
-
-        // 2) Logged-in web API.
         var cookieHeader = MediaGalleryService.BuildCookieHeader(cookiesText, d => MediaGalleryService.IsHostOf(d, "x.com"));
-        if (!cookieHeader.Contains("auth_token=") || !cookieHeader.Contains("ct0="))
+        var loggedIn = cookieHeader.Contains("auth_token=") && cookieHeader.Contains("ct0=");
+
+        var sources = new List<Func<Task<Tweet?>>>
         {
-            throw new InvalidOperationException(
-                "X didn't serve this post publicly (protected account, age-restricted, or deleted). If you can see it while logged in, import your browser's cookies.txt (with a logged-in X session) in Settings.");
+            () => FetchAsGuestAsync(tweetId, ct),
+            () => FetchSyndicationAsync(tweetId, ct),
+        };
+        if (loggedIn) sources.Add(() => FetchLoggedInAsync(tweetId, cookieHeader, ct));
+
+        // A source that has no answer (null) or fails only means: ask the next one.
+        Exception? failure = null;
+        foreach (var source in sources)
+        {
+            try
+            {
+                if (await source() is { } tweet) return ToPost(tweet, tweetId);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                failure = ex; // the last word wins: with cookies that is the logged-in API, which sees the most
+            }
         }
 
-        tweet = await FetchGraphQlAsync(tweetId, cookieHeader, ct)
-            ?? throw new InvalidOperationException(
-                "X returned no data for this post. It may be deleted, or from a protected account your imported cookies' account doesn't follow.");
-        return ToPost(tweet, tweetId);
+        if (failure is not null) ExceptionDispatchInfo.Throw(failure);
+        throw new InvalidOperationException(loggedIn
+            ? "X returned no data for this post. It may be deleted, or from a protected account your imported cookies' account doesn't follow."
+            : "X didn't serve this post publicly (protected account, age-restricted, or deleted). If you can see it while logged in, import your browser's cookies.txt (with a logged-in X session) in Settings.");
     }
 
     // ─── Common tweet shape ──────────────────────────────────────────────────
@@ -106,7 +122,7 @@ public class XPostService
             }
         }
 
-        // Video-only posts go to yt-dlp, which offers the full format/quality choice.
+        // Video-only posts go to yt-dlp, which offers the full format/quality choice (and knows cards and quoted posts).
         if (!items.Any(i => !i.IsVideo)) return null;
 
         return new MediaGalleryPost
@@ -130,32 +146,103 @@ public class XPostService
             : new List<string> { url };
     }
 
-    // ─── 1) Syndication ──────────────────────────────────────────────────────
+    // ─── 1) GraphQL as a guest ───────────────────────────────────────────────
 
-    private static async Task<Tweet?> TrySyndicationAsync(string tweetId, CancellationToken ct)
+    private const string GuestQueryId = "2ICDjqPd81tulZcYrtpTuQ";
+    private static readonly TimeSpan GuestTokenLifetime = TimeSpan.FromMinutes(60); // X expires them after ~3 h
+    private static readonly SemaphoreSlim GuestTokenGate = new(1, 1);
+    private static (string Token, DateTime At) _guestToken;
+
+    private static async Task<Tweet?> FetchAsGuestAsync(string tweetId, CancellationToken ct)
+    {
+        var variables = $$"""{"tweetId":"{{tweetId}}","withCommunity":false,"includePromotedContent":false,"withVoice":false}""";
+        var url = $"https://x.com/i/api/graphql/{GuestQueryId}/TweetResultByRestId?variables={Uri.EscapeDataString(variables)}";
+
+        for (var attempt = 1; ; attempt++)
+        {
+            var token = await GetGuestTokenAsync(ct);
+            var result = await MediaGalleryService.SendAsync(() =>
+            {
+                var request = ApiRequest(HttpMethod.Get, url);
+                request.Headers.TryAddWithoutValidation("x-guest-token", token);
+                return request;
+            }, ct);
+
+            if (result.Status == 200) return ParseGuestResult(result.Text);
+            if (result.Status is not (401 or 403 or 429) || attempt == 2) return null;
+            _guestToken = default; // expired or used up: a new one has a fresh quota
+        }
+    }
+
+    /// <summary>The anonymous token every logged-out browser session gets, reused until it expires.</summary>
+    private static async Task<string> GetGuestTokenAsync(CancellationToken ct)
+    {
+        await GuestTokenGate.WaitAsync(ct);
+        try
+        {
+            if (_guestToken.Token is { Length: > 0 } cached && DateTime.UtcNow - _guestToken.At < GuestTokenLifetime) return cached;
+
+            var result = await MediaGalleryService.SendAsync(
+                () => ApiRequest(HttpMethod.Post, "https://api.x.com/1.1/guest/activate.json"), ct);
+            using var doc = JsonDocument.Parse(result.EnsureSuccess().Text);
+            var token = Str(doc.RootElement, "guest_token");
+            if (token.Length == 0) throw new HttpRequestException("X did not issue a guest token.");
+            _guestToken = (token, DateTime.UtcNow);
+            return token;
+        }
+        finally
+        {
+            GuestTokenGate.Release();
+        }
+    }
+
+    private static HttpRequestMessage ApiRequest(HttpMethod method, string url)
+    {
+        var request = new HttpRequestMessage(method, url);
+        request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + WebBearer);
+        request.Headers.TryAddWithoutValidation("x-twitter-active-user", "yes");
+        request.Headers.Referrer = new Uri(Referer);
+        return request;
+    }
+
+    /// <summary>The tweet in a guest <c>TweetResultByRestId</c> response, or null when X withholds it (deleted, protected, age-restricted).</summary>
+    internal static MediaGalleryPost? ParseGuestPost(string json, string tweetId) =>
+        ParseGuestResult(json) is { } tweet ? ToPost(tweet, tweetId) : null;
+
+    private static Tweet? ParseGuestResult(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        return doc.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object
+            && data.TryGetProperty("tweetResult", out var holder) && holder.ValueKind == JsonValueKind.Object
+            && holder.TryGetProperty("result", out var result)
+            ? ParseTweet(result)
+            : null;
+    }
+
+    // ─── 2) Syndication ──────────────────────────────────────────────────────
+
+    /// <summary>Null for any failure: this API is only a bonus, its errors must not hide what the main one said.</summary>
+    private static async Task<Tweet?> FetchSyndicationAsync(string tweetId, CancellationToken ct)
     {
         try
         {
             var url = $"https://cdn.syndication.twimg.com/tweet-result?id={tweetId}&lang=en&token={SyndicationToken(tweetId)}";
-            using var response = await MediaGalleryService.Http.GetAsync(url, ct);
-            if (!response.IsSuccessStatusCode) return null;
+            var response = await MediaGalleryService.SendAsync(
+                () => new HttpRequestMessage(HttpMethod.Get, url), ct, new HttpRetryPolicy { Attempts = 2, HeaderTimeout = TimeSpan.FromSeconds(6) });
+            if (!response.IsSuccess) return null;
 
-            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            using var doc = JsonDocument.Parse(response.Text);
             var root = doc.RootElement;
             if (Str(root, "__typename") is "TweetTombstone" or "TweetUnavailable") return null;
             if (!root.TryGetProperty("mediaDetails", out var details) || details.ValueKind != JsonValueKind.Array) return null;
 
-            var user = root.TryGetProperty("user", out var u) && u.ValueKind == JsonValueKind.Object ? u : default;
-            return new Tweet(
-                user.ValueKind == JsonValueKind.Object ? Str(user, "screen_name") : "",
-                user.ValueKind == JsonValueKind.Object ? Str(user, "name") : "",
-                StripTrailingLink(Str(root, "text")),
+            var user = root.TryGetProperty("user", out var u) ? u : default;
+            return new Tweet(Str(user, "screen_name"), Str(user, "name"), StripTrailingLink(Str(root, "text")),
                 details.EnumerateArray().Select(ParseMediaEntity).ToList());
         }
-        catch (OperationCanceledException) { throw; }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            return null; // fall through to the logged-in API
+            return null;
         }
     }
 
@@ -180,9 +267,9 @@ public class XPostService
         return Regex.Replace(sb.ToString(), @"(0+|\.)", "");
     }
 
-    // ─── 2) GraphQL (logged in) ──────────────────────────────────────────────
+    // ─── 3) GraphQL (logged in) ──────────────────────────────────────────────
 
-    private static async Task<Tweet?> FetchGraphQlAsync(string tweetId, string cookieHeader, CancellationToken ct)
+    private static async Task<Tweet?> FetchLoggedInAsync(string tweetId, string cookieHeader, CancellationToken ct)
     {
         var (status, json) = await QueryTweetAsync(tweetId, cookieHeader, ct);
 
@@ -200,11 +287,17 @@ public class XPostService
         using var doc = JsonDocument.Parse(json);
         if (!doc.RootElement.TryGetProperty("data", out var data)
             || !data.TryGetProperty("tweet_result_by_rest_id", out var holder)
-            || !holder.TryGetProperty("result", out var result)
-            || result.ValueKind != JsonValueKind.Object)
+            || !holder.TryGetProperty("result", out var result))
         {
             return null;
         }
+        return ParseTweet(result);
+    }
+
+    /// <summary>A GraphQL tweet object (guest and logged-in responses differ only in where the media sits), or null when it is withheld.</summary>
+    private static Tweet? ParseTweet(JsonElement result)
+    {
+        if (result.ValueKind != JsonValueKind.Object) return null;
         // "TweetWithVisibilityResults" wraps the tweet for limited-visibility posts.
         if (result.TryGetProperty("tweet", out var inner) && inner.ValueKind == JsonValueKind.Object) result = inner;
         if (Str(result, "__typename") is "TweetTombstone" or "TweetUnavailable") return null;
@@ -250,21 +343,20 @@ public class XPostService
 
     private static async Task<(int Status, string Json)> QueryTweetAsync(string tweetId, string cookieHeader, CancellationToken ct)
     {
-        var variables = new Dictionary<string, object> { ["restId"] = tweetId, ["withFocalTweet"] = true };
-        foreach (var pv in _providedVariables) variables[pv] = pv.Contains("loggedin", StringComparison.OrdinalIgnoreCase);
+        var provided = _providedVariables.Select(v => $",\"{v}\":{(v.Contains("loggedin", StringComparison.OrdinalIgnoreCase) ? "true" : "false")}");
+        var variables = $$"""{"restId":"{{tweetId}}","withFocalTweet":true{{string.Concat(provided)}}}""";
 
-        var url = $"https://x.com/i/api/graphql/{_queryId}/TweetResultByRestId?variables={Uri.EscapeDataString(JsonSerializer.Serialize(variables))}";
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + WebBearer);
-        request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
-        request.Headers.TryAddWithoutValidation("x-twitter-auth-type", "OAuth2Session");
-        request.Headers.TryAddWithoutValidation("x-twitter-active-user", "yes");
-        request.Headers.Referrer = new Uri(Referer);
+        var url = $"https://x.com/i/api/graphql/{_queryId}/TweetResultByRestId?variables={Uri.EscapeDataString(variables)}";
         var csrf = Regex.Match(cookieHeader, @"(?:^|; )ct0=([^;]+)");
-        if (csrf.Success) request.Headers.TryAddWithoutValidation("x-csrf-token", csrf.Groups[1].Value);
-
-        using var response = await MediaGalleryService.Http.SendAsync(request, ct);
-        return ((int)response.StatusCode, await response.Content.ReadAsStringAsync(ct));
+        var result = await MediaGalleryService.SendAsync(() =>
+        {
+            var request = ApiRequest(HttpMethod.Get, url);
+            request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+            request.Headers.TryAddWithoutValidation("x-twitter-auth-type", "OAuth2Session");
+            if (csrf.Success) request.Headers.TryAddWithoutValidation("x-csrf-token", csrf.Groups[1].Value);
+            return request;
+        }, ct);
+        return (result.Status, result.Text);
     }
 
     /// <summary>
@@ -288,8 +380,11 @@ public class XPostService
                 if (!seen.Add(scriptUrl)) continue;
 
                 string js;
-                try { js = await MediaGalleryService.Http.GetStringAsync(scriptUrl, ct); }
-                catch (HttpRequestException) { continue; }
+                try
+                {
+                    js = (await MediaGalleryService.SendAsync(() => new HttpRequestMessage(HttpMethod.Get, scriptUrl), ct)).EnsureSuccess().Text;
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TimeoutException) { continue; }
 
                 var op = Regex.Match(js, @"params:\{id:`([^`]+)`,metadata:\{\},name:`TweetResultByRestId`[^}]*?providedVariables:\{([^}]*)\}");
                 if (op.Success)
@@ -310,7 +405,7 @@ public class XPostService
                 }
             }
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch { /* keep the old id */ }
         return false;
     }

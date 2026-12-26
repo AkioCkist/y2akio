@@ -59,21 +59,23 @@ public sealed partial class HomePage : Page
         string cookiesPath = "";
         try
         {
+            if (entry.AnalyzedVideo is { } analyzed)
+            {
+                FinishVideoOptions(analyzed);
+                return;
+            }
             if (YtDlpService.NeedsCookies(entry.Url))
                 cookiesPath = await AppSettingsService.Instance.AcquireCookiesFileAsync();
-            var video = await _ytDlp.AnalyzeVideoAsync(entry.Url, cookiesPath);
-            FinishVideoOptions(video);
+            FinishVideoOptions(await Task.Run(() => _ytDlp.AnalyzeVideoAsync(entry.Url, cookiesPath)));
         }
         catch (Exception ex)
         {
             HidePreviewOnError();
-            ErrorBar.Message = ex.Message;
-            ErrorBar.Title = L("Home.ErrorTitle");
-            ErrorBar.IsOpen = true;
+            ShowError(L("Home.ErrorTitle"), ErrorMessages.Describe(ex));
         }
         finally
         {
-            if (!string.IsNullOrEmpty(cookiesPath)) AppSettingsService.Instance.ReleaseCookiesFile();
+            AppSettingsService.Instance.ReleaseCookiesFile(cookiesPath);
             AnalyzingRing.IsActive = false;
             DownloadPlaylistButton.IsEnabled = true;
             _analyzeInProgress = false;
@@ -94,17 +96,12 @@ public sealed partial class HomePage : Page
 
         var isVideo = VideoFormatToggle.IsChecked == true;
         var qualitySelection = QualityComboBox.SelectedItem as string ?? "";
-        var batchId = Guid.NewGuid().ToString("N");
-
-        var jobs = selected
-            .Select(entry => DownloadQueueService.Instance.Enqueue(
-                BuildDownloadRequest(entry.Url, isVideo, qualitySelection, ""),
+        TrackJobs(DownloadQueueService.Instance.EnqueueBatch(
+            selected.Select(entry => (
+                BuildDownloadRequest(entry.Url, isVideo, qualitySelection, entry.AnalyzedVideo),
                 entry.Title,
-                ResolveEntryThumbnail(entry) ?? "",
-                qualitySelection,
-                batchId))
-            .ToList();
-        TrackJobs(jobs);
+                ResolveEntryThumbnail(entry) ?? "")),
+            qualitySelection));
     }
 
     // ─── Gallery posts (TikTok photo posts, Facebook / Instagram posts + stories) ─

@@ -61,7 +61,8 @@ public class VideoFormat
                           : GetNum("filesize_approx").HasValue ? (long)GetNum("filesize_approx")!.Value
                           : null,
             FormatNote = GetStr("format_note"),
-            HasVideo = !string.IsNullOrEmpty(vcodec) && vcodec != "none",
+            // Some sites do not name the codec; a picture height is proof enough.
+            HasVideo = vcodec != "none" && (vcodec.Length > 0 || GetNum("height") > 0),
             HasAudio = !string.IsNullOrEmpty(acodec) && acodec != "none",
         };
     }

@@ -26,8 +26,7 @@ public sealed partial class HomePage : Page
         UploaderText.Text = video.Uploader;
         DurationText.Text = video.DurationDisplay;
 
-        if (!string.IsNullOrWhiteSpace(video.ThumbnailUrl) && Uri.TryCreate(video.ThumbnailUrl, UriKind.Absolute, out var thumbUri))
-            ThumbnailImage.Source = new BitmapImage(thumbUri);
+        if (Helpers.ThumbnailHelper.ToBitmap(video.ThumbnailUrl, 960) is { } thumbnail) ThumbnailImage.Source = thumbnail;
 
         PopulateSubtitleLanguages(video);
         SubtitleOptionsPanel.Visibility = SubtitlesCheck.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
@@ -44,10 +43,13 @@ public sealed partial class HomePage : Page
         SubtitleLanguageComboBox.Items.Add(new SubtitleLanguage("none", "None"));
         SubtitleLanguageComboBox.SelectedIndex = 0;
 
-        // Auto-generated: multi-select checklist.
-        _autoSubtitleLangs = new ObservableCollection<SubtitleSelection>();
-        foreach (var (code, name) in video.AutoSubtitleLanguages.OrderBy(p => p.Value))
-            _autoSubtitleLangs.Add(new SubtitleSelection(code, $"{name} ({code})"));
+        // Auto-generated: multi-select checklist. YouTube offers a machine translation into 150+ languages;
+        // fetching them all gets the download rate-limited, so only the likely ones start ticked.
+        var auto = video.AutoSubtitleLanguages.OrderBy(p => p.Value).ToList();
+        static bool Likely(string code) => code.EndsWith("-orig", StringComparison.Ordinal) || code is "en" or "vi";
+        var anyLikely = auto.Any(p => Likely(p.Key));
+        _autoSubtitleLangs = new ObservableCollection<SubtitleSelection>(
+            auto.Select((p, i) => new SubtitleSelection(p.Key, $"{p.Value} ({p.Key})", anyLikely ? Likely(p.Key) : i == 0)));
         AutoLanguageList.ItemsSource = _autoSubtitleLangs;
     }
 
@@ -176,7 +178,7 @@ public sealed partial class HomePage : Page
     // ─── Download ─────────────────────────────────────────────────────────────
 
     /// <param name="analyzed">The analyzed video, when the download is for it — its info JSON spares yt-dlp a re-extraction.</param>
-    private DownloadRequest BuildDownloadRequest(string url, bool isVideo, string qualitySelection, string cookiesPath, VideoInfo? analyzed = null)
+    private DownloadRequest BuildDownloadRequest(string url, bool isVideo, string qualitySelection, VideoInfo? analyzed = null)
     {
         int? targetHeight = null;
         int? audioKbps = null;
@@ -193,7 +195,10 @@ public sealed partial class HomePage : Page
         }
 
         // Use the correct save folder for the chosen media type (+ \<Site> when that setting is on)
-        var saveFolder = SiteNames.ApplySubfolder(isVideo ? VideoSaveLocationTextBox.Text : AudioSaveLocationTextBox.Text, url);
+        var typedFolder = (isVideo ? VideoSaveLocationTextBox.Text : AudioSaveLocationTextBox.Text)?.Trim().Trim('"') ?? "";
+        if (!Path.IsPathFullyQualified(typedFolder)) // empty or relative: would end up in some random working directory
+            typedFolder = isVideo ? AppSettingsService.Instance.VideoSaveFolder : AppSettingsService.Instance.AudioSaveFolder;
+        var saveFolder = SiteNames.ApplySubfolder(typedFolder, url);
 
         // Non-auto codec forces a transcode → the target container must be MP4 (all codecs here mux into MP4).
         var videoCodec = (VideoCodecComboBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "auto";
@@ -208,7 +213,6 @@ public sealed partial class HomePage : Page
             InfoJsonAnalyzedAtUtc = analyzed?.AnalyzedAtUtc ?? default,
             Kind = isVideo ? MediaKind.Video : MediaKind.Audio,
             SaveFolder = saveFolder,
-            CookiesPath = cookiesPath,
             TargetHeight = targetHeight,
             VideoCodec = videoCodec,
             ContainerFormat = container,
@@ -246,7 +250,7 @@ public sealed partial class HomePage : Page
 
     /// <summary>
     /// Builds the comma-separated --sub-langs value. Manual is a single dropdown choice (or "all" for
-    /// every manual track); auto appends each ticked auto language. "all" alone covers everything.
+    /// every manual track); auto appends each ticked auto language.
     /// </summary>
     private string ResolveSubtitleLangCodes()
     {
@@ -256,15 +260,16 @@ public sealed partial class HomePage : Page
             && SubtitleLanguageComboBox.SelectedItem is SubtitleLanguage manual
             && manual.Code != "none")
         {
-            if (manual.Code == "all")
-                return "all"; // grabs every track, manual and auto
-            codes.Add(manual.Code);
+            if (manual.Code != "all") codes.Add(manual.Code);
+            // yt-dlp's "all" covers manual and auto alike, so next to ticked auto languages the manual ones are listed one by one.
+            else if (ResolveSubtitleAutoEnabled() && _currentVideo is { } video) codes.AddRange(video.ManualSubtitleLanguages.Keys);
+            else return "all";
         }
 
         if (SubtitleAutoCheck.IsChecked == true && _autoSubtitleLangs is { } autoLangs)
             codes.AddRange(autoLangs.Where(l => l.Selected).Select(l => l.Code));
 
-        return codes.Count == 0 ? "all" : string.Join(",", codes);
+        return codes.Count == 0 ? "all" : string.Join(",", codes.Distinct());
     }
 
     /// <summary>Queues the analyzed video in the download manager; this page follows its progress.</summary>
@@ -275,7 +280,7 @@ public sealed partial class HomePage : Page
         var isVideo = VideoFormatToggle.IsChecked == true;
         var qualitySelection = QualityComboBox.SelectedItem as string ?? "";
         // Cookies are leased by the queue when the job actually starts.
-        var request = BuildDownloadRequest(video.OriginalUrl, isVideo, qualitySelection, "", video);
+        var request = BuildDownloadRequest(video.OriginalUrl, isVideo, qualitySelection, video);
         var job = DownloadQueueService.Instance.Enqueue(request, video.Title, video.ThumbnailUrl, qualitySelection);
         TrackJobs(new[] { job });
     }

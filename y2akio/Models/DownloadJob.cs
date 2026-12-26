@@ -46,6 +46,7 @@ public sealed class DownloadJob : INotifyPropertyChanged
     public string QualityLabel { get; set; } = "";
     public string? BatchId { get; set; }
     public DateTime CreatedAt { get; init; } = DateTime.Now;
+    /// <summary>Partial files of jobs started by older versions; new ones live in the job's working folder.</summary>
     public List<string> PartialFiles { get; set; } = new();
 
     /// <summary>Per-job speed limit in KB/s (0 = only the global limit applies).</summary>
@@ -62,6 +63,10 @@ public sealed class DownloadJob : INotifyPropertyChanged
     /// <summary>Raised (UI thread) for every log line of this job's yt-dlp / engine run.</summary>
     public event Action<DownloadJob, string>? LogLine;
     internal void RaiseLog(string line) => LogLine?.Invoke(this, line);
+    internal bool HasLogListener => LogLine is not null;
+
+    /// <summary>The running (or finished) deletion of this job's partial files.</summary>
+    internal System.Threading.Tasks.Task Cleanup { get; set; } = System.Threading.Tasks.Task.CompletedTask;
 
     // ── Live state ──────────────────────────────────────────────────────────
 
@@ -200,14 +205,6 @@ public sealed class DownloadJobRecord
     public string Title { get; set; } = "";
     public string Site { get; set; } = "";
     public string ThumbnailUrl { get; set; } = "";
-
-    private Microsoft.UI.Xaml.Media.ImageSource? _thumbnailSource;
-    /// <summary>Lazily created bitmap for the list (x:Bind cannot convert a string to an ImageSource).</summary>
-    [JsonIgnore]
-    public Microsoft.UI.Xaml.Media.ImageSource? ThumbnailSource =>
-        _thumbnailSource ??= Uri.TryCreate(ThumbnailUrl, UriKind.Absolute, out var uri)
-            ? new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(uri) { DecodePixelWidth = 192 }
-            : null;
     public string QualityLabel { get; set; } = "";
     public DateTime CreatedAt { get; set; }
     public DateTime? CompletedAt { get; set; }

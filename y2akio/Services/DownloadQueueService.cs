@@ -11,6 +11,7 @@ using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
+using y2akio.Helpers;
 using y2akio.Models;
 using y2akio.Services.Downloads;
 
@@ -28,15 +29,20 @@ public sealed class DownloadQueueService
 {
     public static DownloadQueueService Instance { get; } = new();
 
-    private static readonly string QueuePath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Y2Akio", "downloads.json");
+    private static readonly string QueuePath = AppPaths.File("downloads.json");
 
-    private const int MaxAutoRetries = 3;
-    private static readonly TimeSpan AutoRetryDelay = TimeSpan.FromSeconds(30);
+    /// <summary>Waits before the automatic retries: short ones for a dropped connection, long ones for an outage.</summary>
+    private static readonly TimeSpan[] AutoRetryDelays =
+    {
+        TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(3),
+    };
+    private static readonly TimeSpan SaveDelay = TimeSpan.FromMilliseconds(500);
     private const int KeepFinishedJobs = 200;
 
     private DispatcherQueue? _dispatcher;
     private DispatcherQueueTimer? _timer;
+    private DispatcherQueueTimer? _saveTimer;
+    private Task _saving = Task.CompletedTask;
     private YtDlpService? _ytDlp;
     private bool _shuttingDown;
     private int _completedSinceArmed;
@@ -84,6 +90,11 @@ public sealed class DownloadQueueService
 
         NetworkChange.NetworkAvailabilityChanged += (_, e) => dispatcher.TryEnqueue(() => OnNetworkChanged(e.IsAvailable));
 
+        _saveTimer = dispatcher.CreateTimer();
+        _saveTimer.Interval = SaveDelay;
+        _saveTimer.IsRepeating = false;
+        _saveTimer.Tick += (_, _) => WriteInBackground();
+
         _timer = dispatcher.CreateTimer();
         _timer.Interval = TimeSpan.FromSeconds(5);
         _timer.Tick += (_, _) => OnTimer();
@@ -102,7 +113,10 @@ public sealed class DownloadQueueService
             job.StopReason = StopReason.Shutdown;
             try { job.Cts?.Cancel(); } catch { /* ignore */ }
         }
-        Save();
+        _saveTimer?.Stop();
+        try { Task.WaitAll(Jobs.Select(j => j.Cleanup).ToArray(), TimeSpan.FromSeconds(2)); } catch { /* best-effort */ }
+        try { _saving.Wait(TimeSpan.FromSeconds(5)); } catch { /* the write below replaces it */ }
+        Write(Snapshot());
     }
 
     private void ApplySettings() =>
@@ -111,6 +125,24 @@ public sealed class DownloadQueueService
     // ─── Public commands ─────────────────────────────────────────────────────
 
     public DownloadJob Enqueue(DownloadRequest request, string title, string thumbnailUrl, string qualityLabel, string? batchId = null)
+    {
+        var job = Add(request, title, thumbnailUrl, qualityLabel, batchId);
+        Save();
+        Pump();
+        return job;
+    }
+
+    /// <summary>Queues a playlist selection as one step.</summary>
+    public List<DownloadJob> EnqueueBatch(IEnumerable<(DownloadRequest Request, string Title, string ThumbnailUrl)> items, string qualityLabel)
+    {
+        var batchId = Guid.NewGuid().ToString("N");
+        var jobs = items.Select(i => Add(i.Request, i.Title, i.ThumbnailUrl, qualityLabel, batchId)).ToList();
+        Save();
+        Pump();
+        return jobs;
+    }
+
+    private DownloadJob Add(DownloadRequest request, string title, string thumbnailUrl, string qualityLabel, string? batchId)
     {
         var job = new DownloadJob
         {
@@ -123,8 +155,6 @@ public sealed class DownloadQueueService
             StatusText = LocalizationService.Get("Downloads.Status.Queued"),
         };
         Jobs.Insert(0, job); // newest on top
-        Save();
-        Pump();
         return job;
     }
 
@@ -166,7 +196,7 @@ public sealed class DownloadQueueService
             return;
         }
         if (job.Status is DownloadJobStatus.Completed or DownloadJobStatus.Canceled) return;
-        DeletePartials(job);
+        _ = DeletePartialsAsync(job);
         job.Status = DownloadJobStatus.Canceled;
         job.Percent = 0;
         job.Segments = null;
@@ -178,7 +208,7 @@ public sealed class DownloadQueueService
     public void Remove(DownloadJob job)
     {
         if (job.Status == DownloadJobStatus.Downloading) return;
-        if (job.Status != DownloadJobStatus.Completed) DeletePartials(job);
+        if (job.Status != DownloadJobStatus.Completed) _ = DeletePartialsAsync(job);
         Jobs.Remove(job);
         Save();
         Changed();
@@ -246,16 +276,16 @@ public sealed class DownloadQueueService
         Save();
 
         var settings = AppSettingsService.Instance;
-        var cookiesLeased = false;
         try
         {
-            var cookiesPath = "";
-            if (YtDlpService.NeedsCookies(job.Request.Url))
+            await job.Cleanup; // started again right after a cancel: its old files must be gone first
+            if (FindSameFinishedDownload(job) is { } existing)
             {
-                cookiesPath = await settings.AcquireCookiesFileAsync();
-                cookiesLeased = cookiesPath.Length > 0;
+                Complete(job, existing);
+                return;
             }
-            job.Request.CookiesPath = cookiesPath;
+
+            job.Request.CookiesPath = YtDlpService.NeedsCookies(job.Request.Url) ? await settings.AcquireCookiesFileAsync() : "";
 
             // Progress<T> was created on the UI thread, so job updates land there.
             var progress = new Progress<DownloadProgress>(p =>
@@ -272,48 +302,22 @@ public sealed class DownloadQueueService
                 Enabled = settings.MultiConnectionEnabled,
                 MaxConnections = settings.ConnectionsPerFile,
                 RateLimiters = new[] { GlobalLimiter, job.Limiter },
-                OnPartialFile = path => dispatcher.TryEnqueue(() =>
-                {
-                    if (!job.PartialFiles.Contains(path, StringComparer.OrdinalIgnoreCase)) job.PartialFiles.Add(path);
-                    Save();
-                }),
             };
             var request = job.Request;
             var ytDlp = _ytDlp!;
 
             // Thread pool: the engine's connections must not run their continuations on the UI thread.
             var saved = await Task.Run(() => ytDlp.DownloadAsync(
-                request, progress, cts.Token, line => dispatcher.TryEnqueue(() => job.RaiseLog(line)), engine));
-
-            job.SavedPath = saved;
-            job.Percent = 100;
-            job.Segments = null;
-            job.StatusText = "";
-            job.CompletedAt = DateTime.Now;
-            job.PartialFiles.Clear();
-            job.Request.InfoJson = ""; // signed links are useless now; keep downloads.json small
-            job.Status = DownloadJobStatus.Completed;
-            _retries.Remove(job.Id);
-            if (WhenDone != WhenDoneAction.None) _completedSinceArmed++;
-
-            await HistoryService.Instance.AddAsync(new DownloadHistoryItem
-            {
-                Title = job.Title,
-                Kind = job.Request.Kind,
-                QualityLabel = job.QualityLabel,
-                FilePath = saved,
-                FolderPath = job.Request.SaveFolder,
-                CompletedAt = DateTime.Now,
-            });
-            ToastService.ShowDownloadComplete(job.Title, saved);
-            JobFinished?.Invoke(job);
+                request, progress, cts.Token,
+                line => { if (job.HasLogListener) dispatcher.TryEnqueue(() => job.RaiseLog(line)); }, engine));
+            Complete(job, saved);
         }
-        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        catch (Exception) when (cts.IsCancellationRequested) // whatever a stopped tool or connection reports
         {
             switch (job.StopReason)
             {
                 case StopReason.Cancel:
-                    DeletePartials(job);
+                    await DeletePartialsAsync(job);
                     job.Percent = 0;
                     job.Segments = null;
                     job.StatusText = "";
@@ -333,28 +337,27 @@ public sealed class DownloadQueueService
         }
         catch (Exception ex)
         {
-            var message = FirstLine(ex.Message);
             if (!NetworkInterface.GetIsNetworkAvailable())
             {
                 job.StatusText = LocalizationService.Get("Downloads.WaitingNetwork");
                 job.Status = DownloadJobStatus.WaitingForNetwork;
             }
-            else if (LooksTransient(message) && NextRetry(job) is { } retry)
+            else if (ErrorMessages.IsRetryable(ex) && NextRetry(job) is var (retry, delay))
             {
                 // IDM-style: a network-ish failure is retried automatically a few times.
-                job.StatusText = string.Format(LocalizationService.Get("Downloads.RetryIn"), (int)AutoRetryDelay.TotalSeconds, retry, MaxAutoRetries);
+                job.StatusText = string.Format(LocalizationService.Get("Downloads.RetryIn"), (int)delay.TotalSeconds, retry, AutoRetryDelays.Length);
                 job.Status = DownloadJobStatus.WaitingForNetwork;
             }
             else
             {
-                job.Error = message;
+                job.Error = ErrorMessages.Describe(ex);
                 job.Status = DownloadJobStatus.Failed;
                 JobFinished?.Invoke(job);
             }
         }
         finally
         {
-            if (cookiesLeased) settings.ReleaseCookiesFile();
+            settings.ReleaseCookiesFile(job.Request.CookiesPath);
             job.Request.CookiesPath = "";
             job.Cts = null;
             cts.Dispose();
@@ -367,22 +370,56 @@ public sealed class DownloadQueueService
         }
     }
 
-    private int? NextRetry(DownloadJob job)
+    /// <summary>Marks the job completed. From here on nothing (history, toast, listeners) can turn it into a failure.</summary>
+    private void Complete(DownloadJob job, string saved)
     {
-        _retries.TryGetValue(job.Id, out var r);
-        if (r.Count >= MaxAutoRetries) return null;
-        _retries[job.Id] = (r.Count + 1, DateTime.Now + AutoRetryDelay);
-        return r.Count + 1;
+        job.SavedPath = saved;
+        job.Percent = 100;
+        job.Segments = null;
+        job.StatusText = "";
+        job.CompletedAt = DateTime.Now;
+        job.Request.InfoJson = ""; // signed links are useless now; keep downloads.json small
+        job.Status = DownloadJobStatus.Completed;
+        _retries.Remove(job.Id);
+        if (WhenDone != WhenDoneAction.None) _completedSinceArmed++;
+
+        _ = RecordAsync(job, saved);
+        ToastService.ShowDownloadComplete(job.Title, saved);
+        try { JobFinished?.Invoke(job); } catch { /* a listener's problem, not the download's */ }
     }
 
-    private static bool LooksTransient(string message)
+    private static async Task RecordAsync(DownloadJob job, string saved)
     {
-        string[] markers =
+        try
         {
-            "timed out", "timeout", "connection", "network", "temporarily", "reset", "unreachable",
-            "HTTP 5", "HTTP Error 5", "No data for", "Name or service", "getaddrinfo", "too many times",
-        };
-        return markers.Any(m => message.Contains(m, StringComparison.OrdinalIgnoreCase));
+            await HistoryService.Instance.AddAsync(new DownloadHistoryItem
+            {
+                Title = job.Title,
+                Kind = job.Request.Kind,
+                QualityLabel = job.QualityLabel,
+                FilePath = saved,
+                FolderPath = job.Request.SaveFolder,
+                CompletedAt = DateTime.Now,
+            });
+        }
+        catch { /* the file is saved; a history entry is not worth an error */ }
+    }
+
+    /// <summary>
+    /// The file an identical, earlier download produced, if it is still there: pressing Download twice
+    /// shows the file instead of fetching it again.
+    /// </summary>
+    private string? FindSameFinishedDownload(DownloadJob job) =>
+        Jobs.FirstOrDefault(j => j != job && j.Status == DownloadJobStatus.Completed
+                                 && j.Request.ProducesSameFileAs(job.Request) && File.Exists(j.SavedPath))?.SavedPath;
+
+    private (int Count, TimeSpan Delay)? NextRetry(DownloadJob job)
+    {
+        _retries.TryGetValue(job.Id, out var r);
+        if (r.Count >= AutoRetryDelays.Length) return null;
+        var delay = AutoRetryDelays[r.Count];
+        _retries[job.Id] = (r.Count + 1, DateTime.Now + delay);
+        return (r.Count + 1, delay);
     }
 
     private void OnTimer()
@@ -464,44 +501,57 @@ public sealed class DownloadQueueService
 
     // ─── Files / persistence ─────────────────────────────────────────────────
 
-    private static void DeletePartials(DownloadJob job)
+    /// <summary>Deletes everything an unfinished job left behind, off the UI thread.</summary>
+    private static Task DeletePartialsAsync(DownloadJob job)
     {
-        foreach (var path in job.PartialFiles)
-        {
-            DownloadState.Delete(path);
-            try { if (File.Exists(path)) File.Delete(path); } catch { /* best-effort */ }
-            try { if (File.Exists(path + ".part")) File.Delete(path + ".part"); } catch { /* best-effort */ }
-        }
+        // Jobs from before the working folders existed kept their partial files next to the final name.
+        var legacy = job.PartialFiles.ToList();
         job.PartialFiles.Clear();
+        var request = job.Request;
+        return job.Cleanup = Task.Run(() =>
+        {
+            foreach (var path in legacy) DownloadState.Delete(path);
+            YtDlpService.DeleteWorkFolder(request);
+        });
     }
 
+    /// <summary>Asks for the queue to be saved shortly; a burst of changes becomes one write.</summary>
     private void Save()
+    {
+        if (_shuttingDown || _saveTimer is null || _saveTimer.IsRunning) return;
+        _saveTimer.Start();
+    }
+
+    private void WriteInBackground()
+    {
+        var records = Snapshot();
+        _saving = _saving.ContinueWith(_ => Write(records), TaskScheduler.Default); // in order, one at a time
+    }
+
+    private List<DownloadJobRecord> Snapshot() => Jobs.Select(j => new DownloadJobRecord
+    {
+        Id = j.Id,
+        Request = j.Request,
+        Title = j.Title,
+        Site = j.Site,
+        ThumbnailUrl = j.ThumbnailUrl,
+        QualityLabel = j.QualityLabel,
+        CreatedAt = j.CreatedAt,
+        CompletedAt = j.CompletedAt,
+        Status = j.Status,
+        Percent = j.Percent,
+        StatusText = j.StatusText,
+        Error = j.Error,
+        SavedPath = j.SavedPath,
+        SpeedLimitKBps = j.SpeedLimitKBps,
+        PartialFiles = j.PartialFiles.ToList(),
+    }).ToList();
+
+    private static void Write(List<DownloadJobRecord> records)
     {
         try
         {
-            var records = Jobs.Select(j => new DownloadJobRecord
-            {
-                Id = j.Id,
-                Request = j.Request,
-                Title = j.Title,
-                Site = j.Site,
-                ThumbnailUrl = j.ThumbnailUrl,
-                QualityLabel = j.QualityLabel,
-                CreatedAt = j.CreatedAt,
-                CompletedAt = j.CompletedAt,
-                Status = j.Status,
-                Percent = j.Percent,
-                StatusText = j.StatusText,
-                Error = j.Error,
-                SavedPath = j.SavedPath,
-                SpeedLimitKBps = j.SpeedLimitKBps,
-                PartialFiles = j.PartialFiles.ToList(),
-            }).ToList();
-
-            Directory.CreateDirectory(Path.GetDirectoryName(QueuePath)!);
-            var tmp = QueuePath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(records, DownloadQueueJsonContext.Default.ListDownloadJobRecord));
-            File.Move(tmp, QueuePath, overwrite: true);
+            AppPaths.WriteAtomically(QueuePath, JsonSerializer.Serialize(records, DownloadQueueJsonContext.Default.ListDownloadJobRecord));
         }
         catch
         {
@@ -546,7 +596,7 @@ public sealed class DownloadQueueService
                 job.StatusText = status == DownloadJobStatus.Completed ? "" : r.StatusText;
                 job.Error = r.Error;
                 job.SavedPath = status == DownloadJobStatus.Completed && !string.IsNullOrWhiteSpace(r.SavedPath) && !File.Exists(r.SavedPath)
-                    ? Helpers.MediaPathRepair.FindByLooseName(r.SavedPath, r.Request.SaveFolder, r.CompletedAt) ?? r.SavedPath
+                    ? MediaPathRepair.FindByLooseName(r.SavedPath, r.Request.SaveFolder, r.CompletedAt) ?? r.SavedPath
                     : r.SavedPath;
                 job.CompletedAt = r.CompletedAt;
                 job.SpeedLimitKBps = r.SpeedLimitKBps;
@@ -555,17 +605,11 @@ public sealed class DownloadQueueService
         }
         catch
         {
-            // corrupt file: start with an empty queue
+            AppPaths.KeepUnreadable(QueuePath); // corrupt: start with an empty queue
         }
     }
 
     private void Changed() => QueueChanged?.Invoke();
-
-    private static string FirstLine(string text)
-    {
-        var line = (text ?? "").Trim().Split('\n')[0].Trim();
-        return line.Length > 300 ? line[..300] + "…" : line;
-    }
 }
 
 [JsonSourceGenerationOptions(WriteIndented = false, UseStringEnumConverter = true)]

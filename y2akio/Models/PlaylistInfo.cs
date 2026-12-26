@@ -18,13 +18,14 @@ public class SubtitleSelection : INotifyPropertyChanged
     public string Name { get; }
     public string Display => $"{Name} ({Code})";
 
-    public SubtitleSelection(string code, string name)
+    public SubtitleSelection(string code, string name, bool selected = true)
     {
         Code = code;
         Name = name;
+        _selected = selected;
     }
 
-    private bool _selected = true;
+    private bool _selected;
     public bool Selected
     {
         get => _selected;
@@ -65,10 +66,12 @@ public class PlaylistInfo
         var entries = new List<PlaylistEntry>();
         if (root.TryGetProperty("entries", out var entriesEl) && entriesEl.ValueKind == JsonValueKind.Array)
         {
+            var position = 0;
             foreach (var e in entriesEl.EnumerateArray())
             {
-                if (e.ValueKind != JsonValueKind.Object) continue;
-                var entry = PlaylistEntry.FromFlatJson(e, originalUrl);
+                position++;
+                if (e.ValueKind != JsonValueKind.Object) continue; // null = private / deleted video
+                var entry = PlaylistEntry.FromFlatJson(e, originalUrl, position);
                 if (!string.IsNullOrWhiteSpace(entry.Url)) entries.Add(entry);
             }
         }
@@ -93,6 +96,12 @@ public class PlaylistEntry : INotifyPropertyChanged
     public string ThumbnailUrl { get; init; } = "";
     public double DurationSeconds { get; init; }
 
+    /// <summary>
+    /// The complete analysis, when the playlist already contained it (an X post with several videos does):
+    /// no second extraction is needed. Null for ordinary playlists.
+    /// </summary>
+    public VideoInfo? AnalyzedVideo { get; init; }
+
     private bool _selected = true;
     /// <summary>Whether this track should be included in a batch playlist download.</summary>
     public bool Selected
@@ -107,11 +116,11 @@ public class PlaylistEntry : INotifyPropertyChanged
         {
             if (DurationSeconds <= 0) return "—";
             var t = System.TimeSpan.FromSeconds(DurationSeconds);
-            return t.Hours > 0 ? $"{t.Hours}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes}:{t.Seconds:00}";
+            return t.TotalHours >= 1 ? $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes}:{t.Seconds:00}";
         }
     }
 
-    public static PlaylistEntry FromFlatJson(JsonElement el, string playlistUrl)
+    public static PlaylistEntry FromFlatJson(JsonElement el, string playlistUrl, int position = 1)
     {
         string GetStr(string name) =>
             el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
@@ -121,7 +130,9 @@ public class PlaylistEntry : INotifyPropertyChanged
             : 0;
 
         var id = GetStr("id");
-        var url = GetStr("url");
+        // A fully extracted entry's "url" is a signed media file that expires, not a page to come back to.
+        var analyzed = el.TryGetProperty("formats", out var formats) && formats.ValueKind == JsonValueKind.Array && formats.GetArrayLength() > 0;
+        var url = analyzed ? PageUrl(playlistUrl, GetStr("webpage_url"), position) : GetStr("url");
         if (string.IsNullOrWhiteSpace(url)) url = GetStr("webpage_url");
         if (string.IsNullOrWhiteSpace(url) && !string.IsNullOrWhiteSpace(id))
         {
@@ -155,8 +166,15 @@ public class PlaylistEntry : INotifyPropertyChanged
             Url = url,
             ThumbnailUrl = thumb,
             DurationSeconds = duration,
+            AnalyzedVideo = analyzed ? VideoInfo.FromJson(el.GetRawText(), url) : null,
         };
     }
+
+    /// <summary>The videos of one X post share the post's address; <c>/video/N</c> tells them apart.</summary>
+    private static string PageUrl(string playlistUrl, string webpageUrl, int position) =>
+        Services.XPostService.IsPostUrl(playlistUrl)
+            ? $"{System.Text.RegularExpressions.Regex.Match(playlistUrl, @"^.*?/status(?:es)?/\d+").Value}/video/{position}"
+            : webpageUrl;
 
     public event PropertyChangedEventHandler? PropertyChanged;
     private void OnPropertyChanged([CallerMemberName] string? name = null) =>

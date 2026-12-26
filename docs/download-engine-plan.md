@@ -10,7 +10,7 @@ Trạng thái: **đã triển khai (cả 5 giai đoạn).** Tài liệu này mô
 | Best (4K), 689 MB, trong app | 31.5 s (~35 MB/s, 6 kết nối) | — |
 | Đóng app khi đang tải 207 MB rồi mở lại | Tải tiếp ngay từ ~233 MB, file cuối giống hệt bản tải liền mạch | — |
 
-Kiểm thử tự động: `y2akio.Tests` (12 test, server HTTP cục bộ có tiêm lỗi): đa kết nối, server không hỗ trợ Range, không có Content-Length, rớt kết nối, kết nối treo, link hết hạn được làm mới, link hết hạn không làm mới được, pause/resume không tải lại phần đã có, file thay đổi khi resume, giới hạn tốc độ, lỗi 5xx, ghi đè file cũ.
+Kiểm thử tự động: `y2akio.Tests` (server HTTP cục bộ có tiêm lỗi; các test khác chạy yt-dlp và ffmpeg thật): đa kết nối, server không hỗ trợ Range, không có Content-Length, rớt kết nối, kết nối treo, link hết hạn được làm mới, link hết hạn không làm mới được, pause/resume không tải lại phần đã có, file thay đổi khi resume, giới hạn tốc độ, lỗi 5xx, ghi đè file cũ.
 
 ```powershell
 dotnet test .\y2akio.Tests
@@ -18,6 +18,7 @@ dotnet test .\y2akio.Tests
 
 ## Khác so với kế hoạch ban đầu
 
+- **Cập nhật 2026-12:** với lượt tải thông thường, app tự chọn định dạng từ info JSON và ghép file bằng một lần chạy ffmpeg (xem [Analyze optimization](analyze-optimization.md)). Cách dưới đây vẫn dùng khi có phụ đề, đổi codec, hoặc khi cách nhanh gặp lỗi.
 - **Không tự merge bằng ffmpeg.** Engine tải từng format vào đúng tên file yt-dlp sẽ dùng (`<tên>.f<id>.<ext>`, lấy từ `yt-dlp -j` trên info JSON), rồi yt-dlp thấy file "already downloaded" và tự merge + hậu xử lý. Ít code hơn, và tên file luôn khớp với yt-dlp.
 - **HLS/DASH (giai đoạn 4)** dùng bộ tải mảnh của yt-dlp: số mảnh song song bằng số kết nối, `--fragment-retries 20`, `--retry-sleep exp=1:30`, `--socket-timeout 20`, và app tự chạy lại yt-dlp tối đa 3 lần khi lỗi mạng (yt-dlp tải tiếp mảnh dở nhờ `--continue`). Chưa có bộ phân tích m3u8/mpd riêng.
 - **Thư mục tự xếp** theo *trang web* (`…\YouTube`, `…\TikTok`), vì app đã tách sẵn thư mục video/âm thanh.

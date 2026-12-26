@@ -13,6 +13,12 @@ Confirm `yt-dlp.exe` exists in the built app's `bin` directory and runs from Pow
 
 The red InfoBar contains the user-facing failure. Expand the Home page log for raw `yt-dlp` output.
 
+## "No such host is known", connection resets, or links that work only sometimes
+
+This is the network, often DNS filtering or a DPI-bypass tool that is being switched on or off. The app handles both states by itself: it asks public DNS servers over HTTPS when Windows' DNS fails, tries all addresses of a site, and repeats broken connections. A download that loses the network continues where it stopped.
+
+If a site still cannot be reached, open it in the browser. When it does not load there either, the site's address itself is blocked, and only a working bypass tool or VPN helps.
+
 ## A YouTube video plays in the browser but is unavailable in Y2Akio
 
 Y2Akio retries bot-check-like failures through the Android player client. That fallback can be limited to lower resolutions, sometimes 360p. If both attempts fail, update `yt-dlp` and check whether the video is private, age-restricted, region-restricted, or requires a browser session.
@@ -36,7 +42,7 @@ For Facebook parser failures, update `yt-dlp`. Y2Akio uses Chrome impersonation 
 
 FFmpeg is missing, inaccessible, or incompatible. Verify the runtime `bin` layout from [Requirements and setup](requirements-and-setup.md), then run `ffmpeg.exe -version` directly.
 
-Loose subtitle or thumbnail sidecars are expected when **save separately** is selected. For embedded output, the app removes sidecars created by the current run on a best-effort basis.
+Loose subtitle or thumbnail sidecars are expected when **save separately** is selected. Embedded thumbnails and subtitles leave no extra files. A hidden `.y2akio-<id>` folder belongs to a paused or interrupted download; cancel that download to remove it.
 
 ## Compression says FFmpeg was not found
 

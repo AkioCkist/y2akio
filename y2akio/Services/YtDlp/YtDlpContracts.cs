@@ -1,14 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.IO;
-using System.Linq;
-using System.Net.Http;
-using System.Text;
-using System.Text.Json;
-using System.Text.RegularExpressions;
-using System.Threading;
-using System.Threading.Tasks;
 using y2akio.Models;
 
 namespace y2akio.Services;
@@ -20,15 +11,19 @@ public class DownloadRequest
     public required MediaKind Kind { get; init; }
     public required string SaveFolder { get; init; }
 
+    /// <summary>Names this download's working folder. Saved with the queue, so a resumed job finds its partial files.</summary>
+    public string WorkId { get; init; } = Guid.NewGuid().ToString("N")[..12];
+
     /// <summary>
     /// yt-dlp info JSON from the analyze step (empty = none). When fresh, the download loads it with
-    /// <c>--load-info-json</c> instead of extracting the page again.
+    /// <c>--load-info-json</c> instead of extracting the page again. Up to a megabyte per video, so it is not
+    /// saved with the queue; a started job has its copy in the working folder.
     /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
     public string InfoJson { get; set; } = "";
     public DateTime InfoJsonAnalyzedAtUtc { get; init; }
 
-    /// <summary>When the user asked for this download. Feeds the date/time file-name prefix, so a paused
-    /// and resumed job keeps the same file names (and finds its partial files again).</summary>
+    /// <summary>When the user asked for this download. Feeds the date/time file-name prefix.</summary>
     public DateTime RequestedAt { get; init; } = DateTime.Now;
 
     // Video-specific
@@ -55,11 +50,25 @@ public class DownloadRequest
 
     public bool EmbedMetadata { get; init; } = true;
 
-    /// <summary>Path to a Netscape-format cookies.txt file, passed to yt-dlp via --cookies (needed for login-gated sites like X/Twitter). Empty = no cookies.</summary>
+    /// <summary>Path to a Netscape-format cookies.txt file, passed to yt-dlp via --cookies (needed for login-gated sites like X/Twitter). Empty = no cookies. Only valid while the job runs.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
     public string CookiesPath { get; set; } = "";
 
     // "embed" -> --embed-thumbnail, "save" -> write thumbnail alongside file, "none" -> skip
     public string ThumbnailMode { get; init; } = "embed";
+
+    /// <summary>True when both requests are for the same link, folder and options, so their results are interchangeable.</summary>
+    public bool ProducesSameFileAs(DownloadRequest o) =>
+        Url == o.Url && string.Equals(SaveFolder, o.SaveFolder, StringComparison.OrdinalIgnoreCase) && Kind == o.Kind
+        && !PrefixDateTime && !o.PrefixDateTime // the name carries the time of each request
+        && PrefixChannel == o.PrefixChannel && IncludeTitle == o.IncludeTitle
+        && EmbedMetadata == o.EmbedMetadata && ThumbnailMode == o.ThumbnailMode
+        && (Kind == MediaKind.Audio
+            ? AudioFormat == o.AudioFormat && AudioBitrateKbps == o.AudioBitrateKbps
+            : TargetHeight == o.TargetHeight && ContainerFormat == o.ContainerFormat && VideoCodec == o.VideoCodec
+              && SubtitlesEnabled == o.SubtitlesEnabled
+              && (!SubtitlesEnabled || (SubtitleManual == o.SubtitleManual && SubtitleAuto == o.SubtitleAuto && SubtitleLangCode == o.SubtitleLangCode
+                                        && SubtitleFormat == o.SubtitleFormat && EmbedSubtitles == o.EmbedSubtitles)));
 }
 
 public class DownloadProgress
@@ -90,9 +99,6 @@ public sealed class DownloadEngineOptions
 
     /// <summary>Speed limiters this download counts against (global, per job).</summary>
     public IReadOnlyList<y2akio.Services.Downloads.RateLimiter> RateLimiters { get; init; } = Array.Empty<y2akio.Services.Downloads.RateLimiter>();
-
-    /// <summary>Told about every partial file the engine starts, so a cancelled job can delete them.</summary>
-    public Action<string>? OnPartialFile { get; init; }
 
     /// <summary>The tightest active limit in bytes/s (0 = none), for yt-dlp's own --limit-rate.</summary>
     public long CurrentRateLimitBytes()

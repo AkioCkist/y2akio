@@ -1,24 +1,39 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <Platforms>x64;x86;ARM64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault> <!-- as in the app -->
+    <BuiltInComInteropSupport>false</BuiltInComInteropSupport> <!-- as in trimmed (Release) builds of the app -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Only the types are needed: the tests never start the Windows App Runtime. -->
+    <WindowsAppSdkBootstrapInitialize>false</WindowsAppSdkBootstrapInitialize>
+    <WindowsAppSdkDeploymentManagerInitialize>false</WindowsAppSdkDeploymentManagerInitialize>
+    <WindowsAppSdkUndockedRegFreeWinRTInitialize>false</WindowsAppSdkUndockedRegFreeWinRTInitialize>
   </PropertyGroup>
 
-  <!-- The download engine has no WinUI dependency, so its sources are compiled straight into the
-       tests instead of referencing the WinUI app project. -->
   <ItemGroup>
-    <Compile Include="..\y2akio\Services\Downloads\SegmentedDownloader.cs" Link="Engine\SegmentedDownloader.cs" />
-    <Compile Include="..\y2akio\Services\Downloads\DownloadState.cs" Link="Engine\DownloadState.cs" />
-    <Compile Include="..\y2akio\Services\Downloads\RateLimiter.cs" Link="Engine\RateLimiter.cs" />
-    <Compile Include="..\y2akio\Services\Downloads\SparseFile.cs" Link="Engine\SparseFile.cs" />
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <!-- Everything below the pages is compiled straight into the tests, because a WinUI executable cannot be
+       referenced. Left out: files that need a running UI. -->
+  <ItemGroup>
+    <Compile Include="..\y2akio\Models\**\*.cs" LinkBase="App\Models" />
+    <Compile Include="..\y2akio\Helpers\**\*.cs" LinkBase="App\Helpers"
+             Exclude="..\y2akio\Helpers\PopupCursorFix.cs;..\y2akio\Helpers\ResponsiveLayout.cs;..\y2akio\Helpers\SegmentBar.cs" />
+    <Compile Include="..\y2akio\Services\**\*.cs" LinkBase="App\Services"
+             Exclude="..\y2akio\Services\ImageResizeService.cs;..\y2akio\Services\Studocu\**" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.4.0" />
     <PackageReference Include="xunit" Version="2.9.2" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
   </ItemGroup>

@@ -267,4 +267,42 @@ public sealed class SegmentedDownloaderTests : IDisposable
     {
         public void Report(T value) => onReport(value);
     }
+
+    [Fact]
+    public async Task Files_share_their_connections_and_the_last_one_gets_all_of_them()
+    {
+        using var folder = new TempFolder();
+        using var server = new TestFileServer(new byte[] { 1 });
+        server.Files["/video"] = TestFileServer.RandomData(10 << 20, 1);
+        server.Files["/audio"] = TestFileServer.RandomData(1 << 20, 2);
+        server.Faults = _ => new Fault(DelayPerChunkMs: 5);
+        var pool = new ConnectionPool(6);
+        int videoAfterAudio = 0, mostInUse = 0;
+        var audioDone = false;
+
+        Task Get(string name, int connections, Action<SegmentedProgress> onProgress) =>
+            new SegmentedDownloader(new SegmentedDownloadOptions { MaxConnections = connections, Pool = pool, MinSplitSize = 128 * 1024, ProgressInterval = TimeSpan.FromMilliseconds(5) })
+                .DownloadAsync(new DownloadSource(server.BaseUrl + name, new Dictionary<string, string>()), folder.File(name), new Direct(onProgress));
+
+        var audio = Get("audio", 2, _ => { });
+        var video = Get("video", 6, p =>
+        {
+            mostInUse = Math.Max(mostInUse, pool.InUse);
+            if (Volatile.Read(ref audioDone)) videoAfterAudio = Math.Max(videoAfterAudio, p.ActiveConnections);
+        });
+        await audio;
+        Volatile.Write(ref audioDone, true);
+        await video.WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal(6, videoAfterAudio);
+        Assert.Equal(6, mostInUse); // both files together, at any time
+        Assert.Equal(0, pool.InUse); // every connection was given back
+        Assert.Equal(server.Files["/video"], File.ReadAllBytes(folder.File("video")));
+        Assert.Equal(server.Files["/audio"], File.ReadAllBytes(folder.File("audio")));
+    }
+
+    private sealed class Direct(Action<SegmentedProgress> report) : IProgress<SegmentedProgress>
+    {
+        public void Report(SegmentedProgress value) => report(value);
+    }
 }

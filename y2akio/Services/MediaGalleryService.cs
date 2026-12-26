@@ -5,10 +5,12 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
-using System.Text;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
+using y2akio.Helpers;
 using y2akio.Models;
+using y2akio.Services.Net;
 
 namespace y2akio.Services;
 
@@ -21,38 +23,39 @@ public static class MediaGalleryService
     public const string UserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
 
-    // UseCookies=false: each scraper sends its site's cookies as a hand-built Cookie header, so the
-    // imported jar never leaks to CDN hosts or other sites.
+    // Cookies are off in the handler: each scraper sends its site's cookies as a hand-built Cookie header, so
+    // the imported jar never leaks to CDN hosts or other sites.
+    // No overall timeout: ResilientHttp limits the wait for headers and for silence, so slow is allowed, stuck is not.
     public static readonly HttpClient Http = CreateClient();
 
     private static HttpClient CreateClient()
     {
-        var handler = new HttpClientHandler
-        {
-            UseCookies = false,
-            AllowAutoRedirect = true,
-            AutomaticDecompression = DecompressionMethods.All,
-        };
-        var client = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(5) };
+        var handler = ResilientHttp.CreateHandler();
+        handler.AutomaticDecompression = DecompressionMethods.All;
+        var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
         client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("en-US,en;q=0.9");
         return client;
     }
 
+    /// <summary>Sends a request through <see cref="Http"/>, retrying network trouble. The request is built anew per attempt.</summary>
+    public static Task<HttpResult> SendAsync(Func<HttpRequestMessage> createRequest, CancellationToken ct, HttpRetryPolicy? policy = null) =>
+        ResilientHttp.SendAsync(Http, createRequest, ct, policy);
+
     /// <summary>GETs a page as a browser navigation would, with an optional Cookie header. Returns the body and the final (post-redirect) URL.</summary>
     public static async Task<(string Html, Uri FinalUri)> GetPageAsync(string url, string cookieHeader, CancellationToken ct)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.Accept.ParseAdd("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-        request.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "navigate");
-        request.Headers.TryAddWithoutValidation("Sec-Fetch-Dest", "document");
-        request.Headers.TryAddWithoutValidation("Sec-Fetch-Site", "none");
-        if (!string.IsNullOrEmpty(cookieHeader)) request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
-
-        using var response = await Http.SendAsync(request, ct);
-        response.EnsureSuccessStatusCode();
-        var html = await response.Content.ReadAsStringAsync(ct);
-        return (html, response.RequestMessage?.RequestUri ?? new Uri(url));
+        var result = await SendAsync(() =>
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.Accept.ParseAdd("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+            request.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "navigate");
+            request.Headers.TryAddWithoutValidation("Sec-Fetch-Dest", "document");
+            request.Headers.TryAddWithoutValidation("Sec-Fetch-Site", "none");
+            if (!string.IsNullOrEmpty(cookieHeader)) request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+            return request;
+        }, ct);
+        return (result.EnsureSuccess().Text, result.FinalUri);
     }
 
     /// <summary>Downloads the first URL in <paramref name="urls"/> that answers (mirrors / lower qualities as fallbacks).</summary>
@@ -63,127 +66,221 @@ public static class MediaGalleryService
         {
             try
             {
-                using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                if (referer is not null) request.Headers.Referrer = new Uri(referer);
-                using var response = await Http.SendAsync(request, ct);
-                response.EnsureSuccessStatusCode();
-                return await response.Content.ReadAsByteArrayAsync(ct);
+                var result = await SendAsync(() =>
+                {
+                    var request = new HttpRequestMessage(HttpMethod.Get, url);
+                    if (referer is not null) request.Headers.Referrer = new Uri(referer);
+                    return request;
+                }, ct);
+                result.EnsureSuccess();
+                // A block / login page answered with 200 is not the picture.
+                if (result.Body.Length > 0 && !result.ContentType.StartsWith("text/", StringComparison.OrdinalIgnoreCase)) return result.Body;
+                last = new HttpRequestException($"{new Uri(url).Host} returned a web page instead of the file.");
             }
-            catch (OperationCanceledException) { throw; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 last = ex;
             }
         }
-        throw new InvalidOperationException(last?.Message ?? "No download URL.");
+        throw last ?? new InvalidOperationException("No download URL.");
     }
 
     /// <summary>
-    /// Runs the item's lazy full-size lookup once (if it has one) and puts the result in front of its
-    /// preview URLs. A failed lookup just leaves the preview as the download — never fails the save.
+    /// Runs the item's lazy full-size lookup (if it has one) and puts the result in front of its preview
+    /// URLs. A failed lookup leaves the preview as the download and is tried again on the next save.
     /// </summary>
-    public static async Task EnsureFullUrlsAsync(MediaGalleryItem item, CancellationToken ct = default)
+    private static async Task EnsureFullUrlsAsync(MediaGalleryItem item, CancellationToken ct = default)
     {
         if (item.ResolveFullUrlsAsync is not { } resolve) return;
-        item.ResolveFullUrlsAsync = null;
         try
         {
             var full = await resolve(ct);
-            item.Urls.InsertRange(0, full.Where(u => !item.Urls.Contains(u)));
+            if (full.Count == 0) return;
+            item.Urls.InsertRange(0, full.Where(u => !item.Urls.Contains(u)).ToList());
+            item.ResolveFullUrlsAsync = null;
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch { /* keep the preview URL */ }
     }
 
-    /// <summary>Full-size bytes of a gallery item (resolving lazy photos first). Photo bytes are cached on the item; video bytes are not.</summary>
-    public static async Task<byte[]> GetItemBytesAsync(MediaGalleryItem item, string? referer, CancellationToken ct = default)
+    /// <summary>Full-size bytes of a photo (resolving lazy photos first), cached on the item so saving after viewing costs nothing.</summary>
+    public static async Task<byte[]> GetPhotoBytesAsync(MediaGalleryItem item, string? referer, CancellationToken ct = default)
     {
-        if (item.Bytes is { } cached) return cached;
-        await EnsureFullUrlsAsync(item, ct);
-        var data = await DownloadAsync(item.Urls, referer, ct);
-        if (!item.IsVideo) item.Bytes = data;
-        return data;
+        await item.FetchGate.WaitAsync(ct);
+        try
+        {
+            if (item.Bytes is { } cached) return cached;
+            await EnsureFullUrlsAsync(item, ct);
+            var data = await DownloadAsync(item.Urls, referer, ct);
+            // Not cached while only the preview was reachable, or a later save would keep the small version.
+            if (item.ResolveFullUrlsAsync is null) item.Bytes = data;
+            return data;
+        }
+        finally
+        {
+            item.FetchGate.Release();
+        }
     }
 
+    // ─── Saving ──────────────────────────────────────────────────────────────
+
+    /// <summary>How many photos are fetched ahead of the one being written.</summary>
+    private const int PhotoFetches = 6;
+
+    /// <summary>What a save produced. <see cref="Path"/> is the zip, or the first file of the folder.</summary>
+    public sealed record SaveResult(string Path, string Folder, int Saved, IReadOnlyList<(MediaGalleryItem Item, Exception Error)> Failed);
+
     /// <summary>
-    /// Video bytes of a gallery item through the multi-connection engine (several connections, retries,
-    /// no full re-download on a dropped connection). Falls back to the plain single-request download.
+    /// Saves the items as loose files into <paramref name="saveFolder"/>\author_postId, or as one
+    /// author_postId.zip in it. Nothing existing is overwritten. An item that cannot be fetched is skipped and
+    /// listed in the result; when none can, its error is thrown.
     /// </summary>
-    public static async Task<byte[]> GetVideoBytesSegmentedAsync(
-        MediaGalleryItem item, string? referer, Downloads.RateLimiter? limiter = null, CancellationToken ct = default)
+    /// <param name="onProgress">Called with (items done, fraction of the current item) as the save advances.</param>
+    public static async Task<SaveResult> SaveAsync(
+        MediaGalleryPost post, IReadOnlyList<MediaGalleryItem> items, string saveFolder, bool asZip,
+        Downloads.RateLimiter? limiter = null, Action<int, double>? onProgress = null, CancellationToken ct = default)
+    {
+        var baseName = BaseNameFor(post);
+        var folder = asZip ? saveFolder : Path.Combine(saveFolder, baseName);
+        Directory.CreateDirectory(folder);
+
+        // The zip is written under a temporary name: a half-finished archive never looks like a finished one.
+        var zipTemp = asZip ? Path.Combine(folder, $".{baseName}-{Guid.NewGuid():N}.zip.part") : null;
+        var written = new List<string>();
+        var failed = new List<(MediaGalleryItem, Exception)>();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var gate = new SemaphoreSlim(PhotoFetches);
+        // Started in post order, written in post order; only photos, videos stream straight to disk below.
+        var photos = items.Where(i => !i.IsVideo).ToDictionary(i => i, i => FetchAheadAsync(i, post.Referer, gate, stop.Token));
+        try
+        {
+            using (var archive = zipTemp is null ? null : ZipFile.Open(zipTemp, ZipArchiveMode.Create))
+            {
+                for (var n = 0; n < items.Count; n++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var item = items[n];
+                    onProgress?.Invoke(n, 0);
+                    try
+                    {
+                        var stem = $"{baseName}_{item.Index:D2}";
+                        if (item.IsVideo)
+                        {
+                            var done = n;
+                            var temp = Path.Combine(folder, $".{stem}-{Guid.NewGuid():N}.part");
+                            try
+                            {
+                                await DownloadVideoAsync(item, post.Referer, temp, limiter, f => onProgress?.Invoke(done, f), ct);
+                                written.Add(archive is null
+                                    ? MoveToFreeName(temp, Path.Combine(folder, stem + ".mp4"))
+                                    // Already compressed: storing avoids burning CPU for ~0% gain.
+                                    : archive.CreateEntryFromFile(temp, stem + ".mp4", CompressionLevel.NoCompression).Name);
+                            }
+                            finally
+                            {
+                                TryDelete(temp);
+                            }
+                        }
+                        else
+                        {
+                            var data = await photos[item];
+                            var name = $"{stem}.{item.ExtensionFor(data)}";
+                            if (archive is null)
+                            {
+                                var temp = Path.Combine(folder, $".{stem}-{Guid.NewGuid():N}.part");
+                                try
+                                {
+                                    await File.WriteAllBytesAsync(temp, data, ct);
+                                    written.Add(MoveToFreeName(temp, Path.Combine(folder, name)));
+                                }
+                                finally
+                                {
+                                    TryDelete(temp);
+                                }
+                            }
+                            else
+                            {
+                                await using var entry = archive.CreateEntry(name, CompressionLevel.NoCompression).Open();
+                                await entry.WriteAsync(data, ct);
+                                written.Add(name);
+                            }
+                        }
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested && !IsStorageFailure(ex))
+                    {
+                        failed.Add((item, ex));
+                    }
+                }
+            }
+
+            if (written.Count == 0) ExceptionDispatchInfo.Throw(failed[0].Item2);
+            onProgress?.Invoke(items.Count, 0);
+            var target = zipTemp is null ? written[0] : MoveToFreeName(zipTemp, Path.Combine(folder, baseName + ".zip"));
+            return new SaveResult(target, folder, written.Count, failed);
+        }
+        finally
+        {
+            stop.Cancel();
+            foreach (var task in photos.Values) _ = task.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
+            try { await Task.WhenAll(photos.Values); } catch { /* reported per item */ }
+            if (zipTemp is not null) TryDelete(zipTemp);
+        }
+    }
+
+    private static async Task<byte[]> FetchAheadAsync(MediaGalleryItem item, string? referer, SemaphoreSlim gate, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try { return await GetPhotoBytesAsync(item, referer, ct); }
+        finally { gate.Release(); }
+    }
+
+    /// <summary>Downloads a video item through the multi-connection engine, trying its mirrors / lower qualities in order.</summary>
+    private static async Task DownloadVideoAsync(
+        MediaGalleryItem item, string? referer, string target, Downloads.RateLimiter? limiter, Action<double> onFraction, CancellationToken ct)
     {
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["User-Agent"] = UserAgent };
         if (referer is not null) headers["Referer"] = referer;
-        var options = new Downloads.SegmentedDownloadOptions
+        var downloader = new Downloads.SegmentedDownloader(new Downloads.SegmentedDownloadOptions
         {
             MaxConnections = AppSettingsService.Instance.ConnectionsPerFile,
+            MaxRetries = 6,
             RateLimiters = limiter is null ? Array.Empty<Downloads.RateLimiter>() : new[] { limiter },
-        };
+        });
+        var progress = new Downloads.DirectProgress<Downloads.SegmentedProgress>(p => onFraction(p.Percent / 100));
 
+        Exception? last = null;
         foreach (var url in item.Urls)
         {
-            var temp = Path.Combine(Path.GetTempPath(), $"y2akio-gallery-{Guid.NewGuid():N}.bin");
             try
             {
-                await Task.Run(() => new Downloads.SegmentedDownloader(options).DownloadAsync(new Downloads.DownloadSource(url, headers), temp, ct: ct), ct);
-                return await File.ReadAllBytesAsync(temp, ct);
+                await Task.Run(() => downloader.DownloadAsync(new Downloads.DownloadSource(url, headers), target, progress, ct: ct), ct);
+                return;
             }
-            catch (OperationCanceledException) { throw; }
-            catch
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) when (!IsStorageFailure(ex))
             {
-                // try the next mirror / quality
+                last = ex; // next mirror / quality
             }
             finally
             {
-                Downloads.DownloadState.Delete(temp);
-                try { File.Delete(temp); } catch { /* best-effort */ }
+                Downloads.DownloadState.Delete(target);
             }
         }
-        return await GetItemBytesAsync(item, referer, ct);
+        throw last ?? new InvalidOperationException("No download URL.");
     }
 
-    /// <summary>Writes the given items as loose files into <paramref name="folder"/>. Returns the written paths.</summary>
-    public static async Task<List<string>> SaveToFolderAsync(
-        MediaGalleryPost post, IReadOnlyList<(MediaGalleryItem Item, byte[] Data)> items, string folder, CancellationToken ct = default)
-    {
-        Directory.CreateDirectory(folder);
-        var written = new List<string>();
-        foreach (var (item, data) in items)
-        {
-            ct.ThrowIfCancellationRequested();
-            var path = UniquePath(Path.Combine(folder, FileNameFor(post, item, data)));
-            await File.WriteAllBytesAsync(path, data, ct);
-            written.Add(path);
-        }
-        return written;
-    }
+    /// <summary>The disk is full or the folder is not writable: every further item would fail the same way.</summary>
+    private static bool IsStorageFailure(Exception ex) =>
+        NetworkErrors.IsDiskFull(ex) || ex is UnauthorizedAccessException or DirectoryNotFoundException;
 
-    /// <summary>Packs the given items into one .zip at <paramref name="zipPath"/> (never overwrites — picks a free name).</summary>
-    public static async Task<string> SaveAsZipAsync(
-        MediaGalleryPost post, IReadOnlyList<(MediaGalleryItem Item, byte[] Data)> items, string zipPath, CancellationToken ct = default)
+    private static void TryDelete(string path)
     {
-        var dir = Path.GetDirectoryName(zipPath);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        zipPath = UniquePath(zipPath);
-
-        await using var stream = new FileStream(zipPath, FileMode.CreateNew, FileAccess.Write);
-        using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
-        foreach (var (item, data) in items)
-        {
-            ct.ThrowIfCancellationRequested();
-            // Photos/videos are already compressed — Store avoids burning CPU for ~0% gain.
-            var entry = archive.CreateEntry(FileNameFor(post, item, data), CompressionLevel.NoCompression);
-            await using var entryStream = entry.Open();
-            await entryStream.WriteAsync(data, ct);
-        }
-        return zipPath;
+        try { File.Delete(path); } catch { /* best-effort */ }
     }
 
     /// <summary>"author_postId" — used for the per-post subfolder and the zip name.</summary>
     public static string BaseNameFor(MediaGalleryPost post) => SanitizeFileName($"{post.Author}_{post.Id}");
-
-    private static string FileNameFor(MediaGalleryPost post, MediaGalleryItem item, byte[] data) =>
-        $"{BaseNameFor(post)}_{item.Index:D2}.{item.ExtensionFor(data)}";
 
     /// <summary>
     /// Builds a Cookie header from the entries of a Netscape cookies.txt whose domain satisfies
@@ -220,24 +317,8 @@ public static class MediaGalleryService
         host.Equals(domain, StringComparison.OrdinalIgnoreCase)
         || host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
 
-    public static string SanitizeFileName(string name)
-    {
-        var invalid = Path.GetInvalidFileNameChars();
-        var sb = new StringBuilder(name.Length);
-        foreach (var c in name) sb.Append(invalid.Contains(c) ? '_' : c);
-        return sb.ToString().Trim().TrimEnd('.');
-    }
+    /// <summary>Makes a string usable as a file name: no invalid characters, no reserved device name, not too long.</summary>
+    public static string SanitizeFileName(string name) => FileNames.Sanitize(name, maxLength: 100);
 
-    private static string UniquePath(string path)
-    {
-        if (!File.Exists(path)) return path;
-        var dir = Path.GetDirectoryName(path) ?? "";
-        var stem = Path.GetFileNameWithoutExtension(path);
-        var ext = Path.GetExtension(path);
-        for (var i = 2; ; i++)
-        {
-            var candidate = Path.Combine(dir, $"{stem} ({i}){ext}");
-            if (!File.Exists(candidate)) return candidate;
-        }
-    }
+    private static string MoveToFreeName(string source, string target) => FileNames.MoveToFree(source, target);
 }

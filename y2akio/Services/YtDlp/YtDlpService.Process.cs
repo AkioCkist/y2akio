@@ -2,14 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
-using System.Net.Http;
 using System.Text;
-using System.Text.Json;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
-using y2akio.Models;
+using y2akio.Helpers;
+using y2akio.Services.Net;
 
 namespace y2akio.Services;
 
@@ -44,67 +41,81 @@ public partial class YtDlpService
         });
     }
 
-    private static async Task RunToolAsync(string fileName, string arguments)
+    private Task RunToolAsync(string fileName, string arguments) => RunAsync(fileName, arguments, CancellationToken.None);
+
+    /// <summary>
+    /// Runs yt-dlp. While Windows' DNS is failing, yt-dlp is sent through the app's local proxy, which
+    /// resolves names with the working fallback; see <see cref="LocalTunnelProxy"/>.
+    /// </summary>
+    private Task<(string Stdout, string Stderr, int ExitCode)> RunProcessAsync(
+        string arguments, CancellationToken ct, Action<string>? onOutputLine = null, string? workingDirectory = null) =>
+        // yt-dlp prints in the ANSI code page (1252 on most machines) unless told otherwise, which
+        // silently drops emoji and Vietnamese letters from what we parse.
+        RunAsync(_ytDlpPath, "--encoding utf-8 " + arguments, ct, onOutputLine, workingDirectory, NeedsDnsHelp() ? LocalTunnelProxy.Shared.Url : null);
+
+    /// <summary>A configured system proxy resolves the names itself and must not be bypassed.</summary>
+    private static bool NeedsDnsHelp()
     {
-        using var process = Process.Start(new ProcessStartInfo
+        if (ResilientDns.Shared.SystemHealthy) return false;
+        try { return System.Net.Http.HttpClient.DefaultProxy.GetProxy(new Uri("https://www.youtube.com/")) is null; }
+        catch { return true; }
+    }
+
+    /// <summary>
+    /// Runs a tool to its end and returns its output. Stdout is not collected when
+    /// <paramref name="onOutputLine"/> receives it line by line. On cancellation the whole process tree is
+    /// killed, and the call only returns once it is gone, so its files can be deleted right away.
+    /// </summary>
+    private static async Task<(string Stdout, string Stderr, int ExitCode)> RunAsync(
+        string fileName, string arguments, CancellationToken ct, Action<string>? onOutputLine = null, string? workingDirectory = null, string? proxy = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        var psi = new ProcessStartInfo
         {
             FileName = fileName,
             Arguments = arguments,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        });
-        if (process is null) return;
-        _ = process.StandardError.ReadToEndAsync();
-        await process.StandardOutput.ReadToEndAsync();
-        await process.WaitForExitAsync();
-    }
-
-    private async Task<(string stdout, string stderr, int exitCode)> RunProcessAsync(
-        string arguments, CancellationToken ct, Action<string>? onOutputLine = null, string? workingDirectory = null)
-    {
-        var psi = new ProcessStartInfo
-        {
-            FileName = _ytDlpPath,
-            // yt-dlp prints in the ANSI code page (1252 on most machines) unless told otherwise, which
-            // silently drops emoji and Vietnamese letters from the file paths we parse ("Saved: ...").
-            Arguments = "--encoding utf-8 " + arguments,
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
             WorkingDirectory = workingDirectory ?? "",
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true,
         };
-
-        using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
-        var stdoutBuilder = new StringBuilder();
-        var stderrBuilder = new StringBuilder();
-
-        process.OutputDataReceived += (_, e) =>
+        if (proxy is not null)
         {
-            if (e.Data is null) return;
-            stdoutBuilder.AppendLine(e.Data);
-            onOutputLine?.Invoke(e.Data);
-        };
-        process.ErrorDataReceived += (_, e) =>
-        {
-            if (e.Data is null) return;
-            stderrBuilder.AppendLine(e.Data);
-            onOutputLine?.Invoke(e.Data); // yt-dlp writes progress to stderr on some versions too
-        };
-
-        process.Start();
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
-
-        await using (ct.Register(() => { try { if (!process.HasExited) process.Kill(true); } catch { /* ignore */ } }))
-        {
-            await process.WaitForExitAsync(ct);
+            // Through the environment, not the command line, which other programs can read.
+            psi.Environment["HTTP_PROXY"] = proxy;
+            psi.Environment["HTTPS_PROXY"] = proxy;
+            psi.Environment["NO_PROXY"] = "localhost,127.0.0.1";
         }
 
-        return (stdoutBuilder.ToString(), stderrBuilder.ToString(), process.ExitCode);
+        using var process = Process.Start(psi) ?? throw new System.ComponentModel.Win32Exception(2, fileName);
+        ChildProcesses.Track(process);
+        process.StandardInput.Close(); // ffmpeg would otherwise wait for / react to key presses
+
+        await using var kill = ct.Register(() => { try { process.Kill(entireProcessTree: true); } catch { /* already gone */ } });
+
+        var stdout = onOutputLine is null
+            ? process.StandardOutput.ReadToEndAsync(CancellationToken.None)
+            : PumpLinesAsync(process.StandardOutput, onOutputLine, collect: false);
+        var stderr = PumpLinesAsync(process.StandardError, onOutputLine, collect: true); // yt-dlp writes progress to stderr on some versions too
+        await Task.WhenAll(stdout, stderr);
+        await process.WaitForExitAsync(CancellationToken.None);
+
+        ct.ThrowIfCancellationRequested();
+        return (await stdout, await stderr, process.ExitCode);
+    }
+
+    private static async Task<string> PumpLinesAsync(StreamReader reader, Action<string>? onLine, bool collect)
+    {
+        var all = new StringBuilder();
+        while (await reader.ReadLineAsync() is { } line)
+        {
+            if (collect) all.AppendLine(line);
+            onLine?.Invoke(line);
+        }
+        return all.ToString();
     }
 }

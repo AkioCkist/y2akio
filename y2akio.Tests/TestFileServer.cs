@@ -27,6 +27,10 @@ public sealed class TestFileServer : IDisposable
     private long _bytesServed;
 
     public byte[] Data { get; set; }
+
+    /// <summary>Content per path ("/a.mp4"); every other path serves <see cref="Data"/>.</summary>
+    public Dictionary<string, byte[]> Files { get; } = new();
+    public Dictionary<string, string> ContentTypes { get; } = new();
     public string? ETag { get; set; } = "\"v1\"";
     public bool SupportRanges { get; set; } = true;
     public bool SendContentLength { get; set; } = true;
@@ -92,7 +96,9 @@ public sealed class TestFileServer : IDisposable
         var response = ctx.Response;
         try
         {
-            var data = Data;
+            var path = ctx.Request.Url!.AbsolutePath;
+            var data = Files.TryGetValue(path, out var file) ? file : Data;
+            if (ContentTypes.TryGetValue(path, out var type)) response.ContentType = type;
             long from = 0, to = data.Length - 1;
             long? requestedTo = null;
             var rangeHeader = ctx.Request.Headers["Range"];

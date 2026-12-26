@@ -37,9 +37,6 @@ namespace y2akio
         public App()
         {
             InitializeComponent();
-
-            // Register with the OS notification platform so toasts can be shown.
-            Services.ToastService.EnsureRegistered();
         }
 
         /// <summary>
@@ -50,6 +47,9 @@ namespace y2akio
         {
             MainWindow = new MainWindow();
             MainWindow.Activate();
+
+            // Register with the OS notification platform so toasts can be shown. The window does not wait for it.
+            _ = System.Threading.Tasks.Task.Run(Services.ToastService.EnsureRegistered);
         }
     }
 }

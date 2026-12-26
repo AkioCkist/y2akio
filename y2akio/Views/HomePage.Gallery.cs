@@ -86,20 +86,15 @@ public sealed partial class HomePage : Page
             await gate.WaitAsync(ct);
             try
             {
-                byte[] tileBytes;
-                if (item.ThumbnailUrls.Count > 0)
-                {
-                    tileBytes = await MediaGalleryService.DownloadAsync(item.ThumbnailUrls, post.Referer, ct);
-                }
-                else if (item.IsVideo)
+                if (item.ThumbnailUrls.Count == 0 && item.IsVideo)
                 {
                     item.Failed = true;
                     return;
                 }
-                else
-                {
-                    tileBytes = await MediaGalleryService.GetItemBytesAsync(item, post.Referer, ct);
-                }
+                // Off the UI thread: receiving a dozen photos on it makes the page stutter.
+                var tileBytes = await Task.Run(() => item.ThumbnailUrls.Count > 0
+                    ? MediaGalleryService.DownloadAsync(item.ThumbnailUrls, post.Referer, ct)
+                    : MediaGalleryService.GetPhotoBytesAsync(item, post.Referer, ct), ct);
                 item.Thumbnail = await CreateBitmapAsync(tileBytes, decodeWidth: 344);
             }
             catch (OperationCanceledException) { /* a newer analyze replaced this post */ }
@@ -168,8 +163,12 @@ public sealed partial class HomePage : Page
         else
         {
             BitmapImage bitmap;
-            try { bitmap = await CreateBitmapAsync(await MediaGalleryService.GetItemBytesAsync(item, _currentGalleryPost?.Referer)); }
-            catch { return; }
+            try { bitmap = await CreateBitmapAsync(await MediaGalleryService.GetPhotoBytesAsync(item, _currentGalleryPost?.Referer)); }
+            catch (Exception ex)
+            {
+                ShowError(L("Home.ErrorTitle"), ErrorMessages.Describe(ex));
+                return;
+            }
 
             content = new ScrollViewer
             {
@@ -227,14 +226,15 @@ public sealed partial class HomePage : Page
     {
         if (_currentGalleryPost is not { } post || items.Count == 0 || _galleryDownloading) return;
 
-        var saveFolder = GallerySaveLocationText.Text?.Trim();
-        if (string.IsNullOrWhiteSpace(saveFolder)) saveFolder = AppSettingsService.Instance.VideoSaveFolder;
+        var saveFolder = GallerySaveLocationText.Text?.Trim() ?? "";
+        if (!Path.IsPathFullyQualified(saveFolder)) saveFolder = AppSettingsService.Instance.VideoSaveFolder;
         if (AppSettingsService.Instance.SiteSubfolders)
         {
             var site = post.Referer is not null ? SiteNames.For(post.Referer) : MediaGalleryService.SanitizeFileName(post.Source.Split(' ')[0]);
             saveFolder = Path.Combine(saveFolder, string.IsNullOrWhiteSpace(site) ? "Other" : site);
         }
         var asZip = GallerySaveModeComboBox.SelectedIndex == 1;
+        var lastReport = 0L;
 
         _galleryDownloading = true;
         UpdateGalleryButtons();
@@ -247,65 +247,64 @@ public sealed partial class HomePage : Page
 
         try
         {
-            var payloads = new List<(MediaGalleryItem Item, byte[] Data)>();
-            foreach (var item in items)
-            {
-                GalleryStatusText.Text = string.Format(L("Home.GalleryFetching"), payloads.Count + 1, items.Count);
-                // Videos go through the multi-connection engine; photos are small and usually cached already.
-                var bytes = item.IsVideo
-                    ? await MediaGalleryService.GetVideoBytesSegmentedAsync(item, post.Referer, DownloadQueueService.Instance.GlobalLimiter)
-                    : await MediaGalleryService.GetItemBytesAsync(item, post.Referer);
-                payloads.Add((item, bytes));
-                GalleryProgressBar.Value = payloads.Count * 90.0 / items.Count; // last 10% = writing to disk
-            }
-
-            GalleryStatusText.Text = L("Home.GalleryWriting");
-            var baseName = MediaGalleryService.BaseNameFor(post);
-            string resultPath;
-            string folderPath;
-            if (asZip)
-            {
-                resultPath = await MediaGalleryService.SaveAsZipAsync(post, payloads, Path.Combine(saveFolder, baseName + ".zip"));
-                folderPath = saveFolder;
-            }
-            else
-            {
-                folderPath = Path.Combine(saveFolder, baseName);
-                var written = await MediaGalleryService.SaveToFolderAsync(post, payloads, folderPath);
-                resultPath = written[0];
-            }
+            var result = await Task.Run(() => MediaGalleryService.SaveAsync(
+                post, items, saveFolder, asZip, DownloadQueueService.Instance.GlobalLimiter, ReportProgress));
 
             GalleryProgressBar.Value = 100;
             GalleryStatusText.Text = L("Home.GalleryDone");
-            var savedTarget = asZip ? resultPath : folderPath;
+            var savedTarget = asZip ? result.Path : result.Folder;
             AppendLog($"Saved: {savedTarget}");
 
-            var title = !string.IsNullOrWhiteSpace(post.Title) ? post.Title.Trim() : $"@{post.Author} · {post.Id}";
-            ToastService.ShowDownloadComplete(title, resultPath);
-            ShowDownloadComplete(string.Format(L("Home.GallerySaved"), items.Count, savedTarget));
+            if (result.Failed.Count == 0)
+            {
+                ShowDownloadComplete(string.Format(L("Home.GallerySaved"), result.Saved, savedTarget));
+            }
+            else
+            {
+                foreach (var (item, error) in result.Failed) AppendLog($"ERROR (item {item.Index}): {ErrorMessages.Describe(error)}");
+                ShowError(L("Home.DownloadFailedTitle"), string.Format(
+                    L("Home.GalleryPartlySaved"), result.Saved, items.Count, savedTarget, ErrorMessages.Describe(result.Failed[0].Error)));
+            }
 
+            var title = !string.IsNullOrWhiteSpace(post.Title) ? post.Title.Trim() : $"@{post.Author} · {post.Id}";
+            ToastService.ShowDownloadComplete(title, result.Path);
             await HistoryService.Instance.AddAsync(new DownloadHistoryItem
             {
                 Title = title,
                 Kind = items.All(i => i.IsVideo) ? MediaKind.Video : MediaKind.Image,
-                QualityLabel = $"{post.Source} · {(asZip ? "ZIP · " : "")}{items.Count} file(s)",
-                FilePath = resultPath,
-                FolderPath = folderPath,
+                QualityLabel = $"{post.Source} · {(asZip ? "ZIP · " : "")}{result.Saved} file(s)",
+                FilePath = result.Path,
+                FolderPath = result.Folder,
                 CompletedAt = DateTime.Now,
             });
         }
         catch (Exception ex)
         {
-            AppendLog($"ERROR: {ex.Message}");
-            GalleryStatusText.Text = ex.Message;
-            ErrorBar.Message = ex.Message;
-            ErrorBar.Title = L("Home.DownloadFailedTitle");
-            ErrorBar.IsOpen = true;
+            var message = ErrorMessages.Describe(ex);
+            AppendLog($"ERROR: {message}");
+            GalleryStatusText.Text = message;
+            ShowError(L("Home.DownloadFailedTitle"), message);
         }
         finally
         {
             _galleryDownloading = false;
             UpdateGalleryButtons();
+        }
+
+        // Called from the download threads, for videos many times a second; the bar needs far less.
+        void ReportProgress(int done, double fraction)
+        {
+            var now = Environment.TickCount64;
+            if (fraction > 0 && now - Interlocked.Read(ref lastReport) < 100) return;
+            Interlocked.Exchange(ref lastReport, now);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_galleryDownloading) return; // a late one after the result is already shown
+                GalleryProgressBar.Value = (done + fraction) * 100 / items.Count;
+                GalleryStatusText.Text = done < items.Count
+                    ? string.Format(L("Home.GalleryFetching"), done + 1, items.Count)
+                    : L("Home.GalleryWriting");
+            });
         }
     }
 

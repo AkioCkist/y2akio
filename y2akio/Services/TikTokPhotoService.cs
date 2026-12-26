@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Http;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -63,11 +64,10 @@ public class TikTokPhotoService
     {
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            using var response = await MediaGalleryService.Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-            return response.RequestMessage?.RequestUri?.ToString() ?? url;
+            var result = await MediaGalleryService.SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url), ct);
+            return result.FinalUri.ToString();
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
             return url;
@@ -95,6 +95,7 @@ public class TikTokPhotoService
 
         // Private / friends-only posts only render for a logged-in viewer who is allowed to see them.
         var loggedIn = cookieHeader.Contains("sessionid=");
+        Exception? networkError = null;
         string lastError = loggedIn
             ? "TikTok returned no data for this post. It may be deleted, region-locked, or private / friends-only and not visible to the account in your imported cookies."
             : "TikTok returned no data for this post. If it's private or friends-only, import your browser's cookies.txt (with a logged-in TikTok session that can see it) in Settings.";
@@ -130,13 +131,18 @@ public class TikTokPhotoService
                 if (post.Items.Count > 0) return post;
                 lastError = "This TikTok post has no photos (it's a regular video — paste it as a normal link).";
             }
-            catch (OperationCanceledException) { throw; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (TikTokStatusException status)
+            {
+                throw new InvalidOperationException(status.Describe(loggedIn)); // TikTok's own answer: the other URL form says the same
+            }
             catch (Exception ex)
             {
-                lastError = ex is TikTokStatusException status ? status.Describe(loggedIn) : ex.Message;
+                networkError = ex;
             }
         }
 
+        if (networkError is not null) ExceptionDispatchInfo.Throw(networkError);
         throw new InvalidOperationException(lastError);
     }
 

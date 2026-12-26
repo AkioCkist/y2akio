@@ -10,6 +10,7 @@ using System.Net.Http.Headers;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
+using y2akio.Services.Net;
 
 namespace y2akio.Services.Downloads;
 
@@ -17,6 +18,12 @@ namespace y2akio.Services.Downloads;
 public sealed record DownloadSource(string Url, IReadOnlyDictionary<string, string> Headers)
 {
     public DownloadSource(string url) : this(url, new Dictionary<string, string>()) { }
+}
+
+/// <summary>IProgress that runs on the reporting thread; the receiver marshals to the UI if it has to.</summary>
+public sealed class DirectProgress<T>(Action<T> onReport) : IProgress<T>
+{
+    public void Report(T value) => onReport(value);
 }
 
 public readonly record struct SegmentSnapshot(long Start, long End, long Position, bool Active);
@@ -37,6 +44,9 @@ public sealed class SegmentedDownloadOptions
 {
     /// <summary>Most connections used at once for one file.</summary>
     public int MaxConnections { get; init; } = 8;
+
+    /// <summary>Connections shared with other downloads; null = only <see cref="MaxConnections"/> counts.</summary>
+    public ConnectionPool? Pool { get; init; }
 
     /// <summary>A running segment is only split when at least twice this much is left in it.</summary>
     public long MinSplitSize { get; init; } = 1L << 20;
@@ -115,16 +125,44 @@ public sealed class SegmentedDownloader
     /// </summary>
     public static HttpClient CreateHttpClient()
     {
-        var handler = new SocketsHttpHandler
-        {
-            AutomaticDecompression = DecompressionMethods.None,
-            AllowAutoRedirect = true,
-            UseCookies = false,
-            MaxConnectionsPerServer = 64,
-            ConnectTimeout = TimeSpan.FromSeconds(15),
-            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-        };
+        var handler = ResilientHttp.CreateHandler();
+        handler.AutomaticDecompression = DecompressionMethods.None;
+        handler.MaxConnectionsPerServer = 64;
         return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+    }
+
+    private static HttpRequestMessage CreateRequest(DownloadSource source, long from, long to)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, source.Url);
+        foreach (var (name, value) in source.Headers)
+        {
+            if (string.Equals(name, "Range", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Accept-Encoding", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Host", StringComparison.OrdinalIgnoreCase))
+                continue;
+            request.Headers.TryAddWithoutValidation(name, value);
+        }
+        request.Headers.AcceptEncoding.Clear();
+        request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("identity"));
+        if (to >= 0) request.Headers.Range = new RangeHeaderValue(from, to);
+        return request;
+    }
+
+    /// <summary>Whether the server hands out the file right now. Network trouble counts as yes: it says nothing about the link.</summary>
+    public static async Task<bool> IsReachableAsync(DownloadSource source, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            using var request = CreateRequest(source, 0, 0);
+            using var response = await SharedClient.Value.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            return (int)response.StatusCode < 400;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return true;
+        }
     }
 
     /// <summary>
@@ -276,6 +314,11 @@ public sealed class SegmentedDownloader
             var response = await SendWithRetryAsync(0, _o.RequestWindow - 1, ct);
             try
             {
+                // A login, error or "blocked" page answered with 200 is not the media. (InvalidDataException:
+                // not worth a retry, the caller falls back to another way.)
+                if (response.Content.Headers.ContentType?.MediaType is "text/html")
+                    throw new InvalidDataException("The server returned a web page instead of the file.");
+
                 long total;
                 if (response.StatusCode == HttpStatusCode.PartialContent && ParseContentRange(response) is { } range
                     && range.Start == 0 && range.Total > 0)
@@ -291,7 +334,7 @@ public sealed class SegmentedDownloader
                 }
                 else
                 {
-                    throw new HttpRequestException($"Unexpected response {(int)response.StatusCode} {response.StatusCode}.");
+                    throw new InvalidDataException($"Unexpected response {(int)response.StatusCode} {response.StatusCode}.");
                 }
 
                 OpenPartFile(total, create: true);
@@ -409,21 +452,35 @@ public sealed class SegmentedDownloader
                 running.Add(ConnectionAsync(seg, initial, token));
             }
 
-            if (firstSegment is not null && firstSegment.Remaining > 0) Start(firstSegment, firstResponse);
+            if (firstSegment is not null && firstSegment.Remaining > 0)
+            {
+                _o.Pool?.Take();
+                Start(firstSegment, firstResponse);
+            }
             else firstResponse?.Dispose();
 
             while (true)
             {
+                var freed = _o.Pool?.Freed;
                 if (failure is null && !token.IsCancellationRequested)
                 {
-                    while (running.Count < _o.MaxConnections && NextSegment() is { } next)
-                        Start(next, null);
+                    while (running.Count < _o.MaxConnections)
+                    {
+                        if (running.Count == 0) _o.Pool?.Take();
+                        else if (_o.Pool?.TryTake() == false) break;
+
+                        if (NextSegment() is { } next) { Start(next, null); continue; }
+                        _o.Pool?.Return();
+                        break;
+                    }
                 }
 
                 if (running.Count == 0) break;
 
-                var done = await Task.WhenAny(running);
+                var done = await Task.WhenAny(freed is null || running.Count >= _o.MaxConnections ? running : running.Append(freed));
+                if (done == freed) continue; // another download gave a connection back
                 running.Remove(done);
+                _o.Pool?.Return();
                 Interlocked.Decrement(ref _active);
 
                 if (done.IsFaulted && failure is null)
@@ -718,20 +775,7 @@ public sealed class SegmentedDownloader
         /// <param name="to">Inclusive end, or -1 for no Range header.</param>
         private async Task<HttpResponseMessage> SendAsync(long from, long to, CancellationToken ct)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, _source.Url);
-            foreach (var (name, value) in _source.Headers)
-            {
-                if (string.Equals(name, "Range", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(name, "Accept-Encoding", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(name, "Host", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (!request.Headers.TryAddWithoutValidation(name, value))
-                    request.Content?.Headers.TryAddWithoutValidation(name, value);
-            }
-            request.Headers.AcceptEncoding.Clear();
-            request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("identity"));
-            if (to >= 0) request.Headers.Range = new RangeHeaderValue(from, to);
-
+            using var request = CreateRequest(_source, from, to);
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             connectCts.CancelAfter(_o.StallTimeout);
             try

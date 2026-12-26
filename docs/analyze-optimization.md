@@ -33,6 +33,19 @@ Measured on the bundled yt-dlp 2026.08.19 (YouTube "Me at the zoo"): `--version`
 - **Playlist downloads run 3 at a time**, and one failed entry no longer stops the rest.
 - **GPU recode.** A forced codec (H.264/HEVC/AV1) uses NVENC, Quick Sync or AMF when a test encode proves the encoder works, otherwise falls back to the CPU encoder. The probe result is cached per app run.
 
+## Further speedups (2026-12)
+
+Each yt-dlp start costs about 1 s and each ffmpeg start about 0.9 s (its exe is 222 MB), so the usual download now starts yt-dlp zero times and ffmpeg once after the analysis.
+
+- **Formats are chosen in the app** (`YtDlpService.Plan.cs`) from the analysis JSON, by the same rules as the `-f` / `-S` arguments. Anything unclear is still resolved by `yt-dlp -j`. A test compares both choices.
+- **The thumbnail is fetched while the video downloads.** Up to 8 candidate addresses are asked at the same time. yt-dlp tried them one by one, which took 6 s on videos without a `maxresdefault` image.
+- **One ffmpeg run finishes the file** (`YtDlpService.Finish.cs`): merge or convert, tags, chapters and cover together. yt-dlp takes over for subtitles, forced codecs, Opus / Vorbis covers and after any failure.
+- **Video and audio download side by side** on one shared set of connections (`ConnectionPool`); when the audio is done, the video gets its connections.
+- **Fresh links are waited for.** YouTube answers 403 for the first seconds after an analysis. The app tries the same link again for a moment (up to yt-dlp's `available_at`) before it extracts the link anew, which takes about 6 s.
+- **Notification setup** (registry, shortcut, COM) runs in the background after the window is shown.
+
+Tried without a measurable effect: ReadyToRun compilation of the build output (startup stayed at 0.65–0.95 s).
+
 ## URL classification
 
 `YtDlpService.LooksLikeSingleVideoUrl` returns true only for known single-video forms without a `list` query:

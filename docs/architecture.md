@@ -10,7 +10,7 @@ App startup
      -> HomePage ------------> YtDlpService ------> yt-dlp / FFmpeg
           |                  -> TikTokPhotoService -> TikTok HTTP endpoints
           |                  -> HistoryStore ------> history.json
-          `------------------> AppSettingsService -> settings.json / cookies.txt
+          `------------------> AppSettingsService -> settings.json / cookies-*.txt
      -> ImageResizePage -----> ImageResizeService -> Windows Imaging Component
      -> MediaCompressPage ------------------------> FFmpeg process
      -> SettingsPage --------> AppSettingsService / CookiesProtector
@@ -50,10 +50,23 @@ YouTube bot-check-like failures are retried with the Android player client. Face
 |---|---|---|
 | Language, theme, folders, encrypted cookie blob | `%LocalAppData%\Y2Akio\settings.json` | `AppSettingsService` |
 | Download history | `%LocalAppData%\Y2Akio\history.json` | `HistoryStore` |
-| Temporary plaintext cookie jar | `%LocalAppData%\Y2Akio\cookies.txt` | `AppSettingsService` |
+| Temporary plaintext cookie jar, one per operation | `%LocalAppData%\Y2Akio\cookies-<id>.txt` | `AppSettingsService` |
+| Download queue | `%LocalAppData%\Y2Akio\downloads.json` | `DownloadQueueService` |
+| Unfinished download | Hidden `.y2akio-<id>` folder inside the save folder | `YtDlpService` |
 | Downloaded and generated media | User-selected folders | Feature page/service |
 
 The `Y2Akio`/`y2akio` path casing differs between settings and history source code, but Windows resolves both to the same case-insensitive directory.
+
+All paths come from `AppPaths`. `AppJsonContext` holds the source-generated JSON code: reflection-based JSON is switched off, because trimmed Release builds do not have it.
+
+## Network
+
+Site scrapers and the download engine share `Services/Net`:
+
+- `ResilientDns` uses Windows' DNS and falls back to DNS-over-HTTPS when it fails. Filtered networks and DPI-bypass tools that are being switched on or off cause exactly that ("No such host is known").
+- `ResilientHttp` tries a host's addresses in parallel and repeats requests that are reset, stall or time out.
+- `LocalTunnelProxy` lets yt-dlp use the same name resolution. It listens on localhost only and is used only while Windows' DNS is failing.
+- `NetworkErrors` and `ErrorMessages` turn failures into a decision (retry or not) and a readable message.
 
 ## Notifications
 

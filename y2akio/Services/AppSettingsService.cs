@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Text.Json;
 using System.Threading.Tasks;
+using y2akio.Helpers;
 
 namespace y2akio.Services;
 
@@ -29,9 +30,7 @@ public class AppSettingsService
     private static AppSettingsService? _instance;
     public static AppSettingsService Instance => _instance ??= new();
 
-    private static readonly string SettingsPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "Y2Akio", "settings.json");
+    private static readonly string SettingsPath = AppPaths.File("settings.json");
 
     private AppSettingsData _data = new();
 
@@ -86,29 +85,27 @@ public class AppSettingsService
         {
             if (File.Exists(SettingsPath))
             {
-                var loaded = JsonSerializer.Deserialize<AppSettingsData>(File.ReadAllText(SettingsPath));
+                var loaded = JsonSerializer.Deserialize(File.ReadAllText(SettingsPath), AppJsonContext.Default.AppSettingsData);
                 if (loaded != null) _data = loaded;
             }
         }
         catch
         {
-            // Corrupt/missing file → fall back to defaults.
+            AppPaths.KeepUnreadable(SettingsPath); // corrupt → fall back to defaults
         }
 
         if (string.IsNullOrWhiteSpace(VideoSaveFolder)) VideoSaveFolder = downloads;
         if (string.IsNullOrWhiteSpace(AudioSaveFolder)) AudioSaveFolder = downloads;
 
-        // No cookies configured → make sure no leftover plaintext cookie file survives a past session.
-        if (!HasCookies) CleanupCookiesFile();
+        // A crash can leave a decrypted cookie file behind; nothing is using one yet at this point.
+        CleanupCookiesFile();
     }
 
     private void Save()
     {
         try
         {
-            var dir = Path.GetDirectoryName(SettingsPath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(_data));
+            AppPaths.WriteAtomically(SettingsPath, JsonSerializer.Serialize(_data, AppJsonContext.Default.AppSettingsData));
         }
         catch
         {
@@ -177,75 +174,49 @@ public class AppSettingsService
         HasCookies ? await CookiesProtector.UnprotectAsync(_data.CookiesEncrypted) : null;
 
     /// <summary>
-    /// Path to a decrypted cookies.txt yt-dlp can consume. Written on demand into the app's own
-    /// data folder (not TEMP), and deleted again via <see cref="CleanupCookiesFile"/> once the
-    /// analyze/download is done. Empty string = no cookies configured.
-    /// </summary>
-    public async Task<string> GetCookiesFilePathAsync()
-    {
-        if (!HasCookies) return "";
-        var plain = await DecryptCookiesAsync();
-        if (string.IsNullOrWhiteSpace(plain)) return "";
-
-        var path = DecryptedCookiesPath;
-        try
-        {
-            var dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            await File.WriteAllTextAsync(path, plain);
-        }
-        catch { return ""; }
-        return path;
-    }
-
-    private readonly System.Threading.SemaphoreSlim _cookieGate = new(1, 1);
-    private int _cookieLeases;
-
-    /// <summary>
-    /// Like <see cref="GetCookiesFilePathAsync"/>, but shared: concurrent analyses and queued downloads
-    /// each take a lease, and the plaintext file is only deleted when the last lease is released
-    /// (<see cref="ReleaseCookiesFile"/>). Without this, one finished job deleted the file under another.
+    /// Writes the decrypted cookies to a file for one yt-dlp run and returns its path ("" = no cookies).
+    /// Hand it back with <see cref="ReleaseCookiesFile"/>. Every run gets its own copy, because yt-dlp rewrites
+    /// the file when it exits: with a shared one, parallel downloads read half-written cookies.
+    /// It lives in the app's own data folder, not in TEMP.
     /// </summary>
     public async Task<string> AcquireCookiesFileAsync()
     {
-        await _cookieGate.WaitAsync();
+        var plain = await DecryptCookiesAsync();
+        if (string.IsNullOrWhiteSpace(plain)) return "";
+
+        var path = AppPaths.File($"{CookiesFilePrefix}{Guid.NewGuid():N}.txt");
         try
         {
-            var path = _cookieLeases > 0 && File.Exists(DecryptedCookiesPath)
-                ? DecryptedCookiesPath
-                : await GetCookiesFilePathAsync();
-            if (!string.IsNullOrEmpty(path)) _cookieLeases++;
+            Directory.CreateDirectory(AppPaths.DataDir);
+            await File.WriteAllTextAsync(path, plain);
             return path;
         }
-        finally
+        catch
         {
-            _cookieGate.Release();
+            ReleaseCookiesFile(path);
+            return "";
         }
     }
 
-    /// <summary>Releases a lease from <see cref="AcquireCookiesFileAsync"/>; the last one deletes the plaintext file.</summary>
-    public void ReleaseCookiesFile()
+    /// <summary>Deletes a file from <see cref="AcquireCookiesFileAsync"/> ("" is fine).</summary>
+    public void ReleaseCookiesFile(string path)
     {
-        _cookieGate.Wait();
-        try
-        {
-            if (_cookieLeases > 0) _cookieLeases--;
-            if (_cookieLeases == 0) CleanupCookiesFile();
-        }
-        finally
-        {
-            _cookieGate.Release();
-        }
+        if (path.Length == 0) return;
+        try { File.Delete(path); } catch { /* CleanupCookiesFile gets it at the latest on the next start */ }
     }
 
-    /// <summary>Deletes the plaintext cookie temp file so nothing sensitive lingers on disk.</summary>
+    /// <summary>Deletes every plaintext cookie file so nothing sensitive lingers on disk.</summary>
     public void CleanupCookiesFile()
     {
-        try { if (File.Exists(DecryptedCookiesPath)) File.Delete(DecryptedCookiesPath); } catch { /* best-effort */ }
+        try
+        {
+            if (!Directory.Exists(AppPaths.DataDir)) return;
+            foreach (var file in Directory.EnumerateFiles(AppPaths.DataDir, "cookies*.txt")) ReleaseCookiesFile(file);
+        }
+        catch { /* best-effort */ }
     }
 
-    private static string DecryptedCookiesPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Y2Akio", "cookies.txt");
+    private const string CookiesFilePrefix = "cookies-";
 }
 
 /// <summary>Serializable settings payload. Enum values serialize as strings (System.Text.Json default).</summary>

@@ -97,6 +97,7 @@ public static class LocalizationService
         ["Home.GalleryWriting"]     = D("Saving...",         "Đang lưu..."),
         ["Home.GalleryDone"]        = D("Done",              "Hoàn tất"),
         ["Home.GallerySaved"]       = D("{0} file(s) saved to {1}", "Đã lưu {0} file vào {1}"),
+        ["Home.GalleryPartlySaved"] = D("{0} of {1} file(s) saved to {2}. The rest failed: {3}", "Đã lưu {0}/{1} file vào {2}. Phần còn lại bị lỗi: {3}"),
         ["Home.GalleryBusy"]        = D("Wait for the current gallery download to finish.", "Vui lòng đợi tải hiện tại hoàn tất."),
 
         ["Home.DownloadFailedTitle"] = D("Download failed",   "Tải xuống thất bại"),
@@ -148,6 +149,24 @@ public static class LocalizationService
         ["Downloads.Status.Completed"]       = D("Completed",            "Hoàn tất"),
         ["Downloads.Status.Failed"]          = D("Failed",               "Lỗi"),
         ["Downloads.Status.Canceled"]        = D("Canceled",             "Đã hủy"),
+
+        // ── Failures (Services/ErrorMessages.cs) ──
+        ["Error.InvalidLink"]       = D("That doesn't look like a web link. Paste the full address, for example https://x.com/...", "Đây không giống một đường link. Hãy dán đầy đủ địa chỉ, ví dụ https://x.com/..."),
+        ["Error.Dns"]               = D("The site's address could not be looked up (DNS). Turn your DPI bypass tool or VPN on or off, then try again.", "Không tra được địa chỉ của trang (DNS). Hãy bật hoặc tắt công cụ vượt DPI/VPN rồi thử lại."),
+        ["Error.ConnectionBlocked"] = D("The connection to the site was cut off, usually because the network blocks it. Turn on your DPI bypass tool or VPN, then try again.", "Kết nối tới trang bị ngắt, thường là do nhà mạng chặn. Hãy bật công cụ vượt DPI/VPN rồi thử lại."),
+        ["Error.Timeout"]           = D("The site did not answer in time. Try again in a moment.", "Trang không phản hồi kịp. Hãy thử lại sau ít phút."),
+        ["Error.Offline"]           = D("No internet connection.", "Không có kết nối mạng."),
+        ["Error.RateLimited"]       = D("The site is limiting requests right now. Wait a few minutes and try again.", "Trang đang giới hạn số lượt truy cập. Hãy đợi vài phút rồi thử lại."),
+        ["Error.LoginRequired"]     = D("The site only shows this to logged-in users. Import your browser's cookies.txt in Settings.", "Trang chỉ cho người đã đăng nhập xem nội dung này. Hãy nhập cookies.txt của trình duyệt trong Cài đặt."),
+        ["Error.NotFound"]          = D("This content no longer exists or the link is wrong.", "Nội dung không còn tồn tại hoặc link sai."),
+        ["Error.Forbidden"]         = D("The site refused access (403). Analyze the link again; if it keeps failing, import cookies.txt in Settings.", "Trang từ chối truy cập (403). Hãy phân tích lại link; nếu vẫn lỗi, nhập cookies.txt trong Cài đặt."),
+        ["Error.Drm"]               = D("This content is DRM-protected and cannot be downloaded.", "Nội dung được bảo vệ bằng DRM nên không tải được."),
+        ["Error.UnsupportedUrl"]    = D("This link is not supported.", "Link này không được hỗ trợ."),
+        ["Error.NoMedia"]           = D("There is no video or photo to download in this link.", "Link này không có video hay ảnh để tải."),
+        ["Error.DiskFull"]          = D("Not enough disk space for this download.", "Ổ đĩa không đủ dung lượng để tải."),
+        ["Error.FolderAccess"]      = D("The save folder cannot be written to. Choose another folder.", "Không ghi được vào thư mục lưu. Hãy chọn thư mục khác."),
+        ["Error.ToolMissing"]       = D("yt-dlp or ffmpeg is missing. Reinstall the app or restore its bin folder.", "Thiếu yt-dlp hoặc ffmpeg. Hãy cài lại app hoặc khôi phục thư mục bin."),
+        ["Error.EmptyPlaylist"]     = D("This playlist is empty or private.", "Playlist này trống hoặc ở chế độ riêng tư."),
 
         // ── SettingsPage ──
         ["Settings.Title"]            = D("Settings",            "Cài đặt"),

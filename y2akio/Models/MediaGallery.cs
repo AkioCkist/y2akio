@@ -40,20 +40,18 @@ public class MediaGalleryItem : INotifyPropertyChanged
 
     /// <summary>
     /// Optional: looks up the full-size URLs on demand, for photos the page only listed as a preview
-    /// (Facebook albums beyond the first few). Run once via <see cref="Services.MediaGalleryService.EnsureFullUrlsAsync"/>;
+    /// (Facebook albums beyond the first few). Run via <see cref="Services.MediaGalleryService.EnsureFullUrlsAsync"/>;
     /// <see cref="Urls"/> then starts with the full-size result, the preview staying as fallback.
     /// </summary>
     public Func<CancellationToken, Task<List<string>>>? ResolveFullUrlsAsync { get; set; }
     public int Width { get; init; }
     public int Height { get; init; }
 
-    private byte[]? _bytes;
-    /// <summary>Cached full-size photo bytes (never set for videos).</summary>
-    public byte[]? Bytes
-    {
-        get => _bytes;
-        set { _bytes = value; OnPropertyChanged(); }
-    }
+    /// <summary>Cached full-size photo bytes (never set for videos). Set from background threads; nothing binds to it.</summary>
+    public byte[]? Bytes { get; set; }
+
+    /// <summary>Held while the full-size photo is looked up and fetched: the tile and "Save" then share one download.</summary>
+    internal SemaphoreSlim FetchGate { get; } = new(1, 1);
 
     private ImageSource? _thumbnail;
     public ImageSource? Thumbnail

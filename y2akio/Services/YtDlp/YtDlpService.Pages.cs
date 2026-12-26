@@ -26,7 +26,9 @@ public partial class YtDlpService
         Directory.CreateDirectory(dir);
         try
         {
-            var args = new StringBuilder("--simulate --no-warnings --no-playlist --impersonate chrome --write-pages ");
+            url = NormalizeUrl(url);
+            await Net.ResilientDns.Shared.ProbeAsync(url, ct);
+            var args = new StringBuilder("--simulate --no-warnings --no-playlist --socket-timeout 15 --impersonate chrome --write-pages ");
             if (!string.IsNullOrWhiteSpace(cookiesText))
             {
                 var cookiesPath = Path.Combine(dir, "cookies.txt");
